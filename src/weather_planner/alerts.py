@@ -30,6 +30,7 @@ SERIES = {
     "temperature_below": ("temperature_2m", False),
     "temperature_above": ("temperature_2m", True),
     "cape": ("cape", True),
+    "sunshine": ("sunshine_duration", True),
 }
 DIRECTION = "wind_direction_10m"
 
@@ -112,7 +113,8 @@ class Alert:
         parts = []
         for condition, value in self.values.items():
             if condition in WIND_CONDITIONS:
-                text = f"{'wind' if condition == 'wind' else 'gusts'} to {format_speed(value, wind_unit)}"
+                what = "wind" if condition == "wind" else "gusts"
+                text = f"{what} {'averaging' if self.rule.mean else 'to'} {format_speed(value, wind_unit)}"
                 if condition == source and self.direction is not None:
                     text += f" from {compass_name(self.direction)}"
                 if condition == "effective_gust":
@@ -124,10 +126,15 @@ class Alert:
                 text = f"waves to {value:.1f} m"
                 if condition == source and self.direction is not None:
                     text += f" from {compass_name(self.direction)}"
+            elif condition in ("temperature_below", "temperature_above") and self.rule.mean:
+                text = f"averaging {value:.0f} °C"
             elif condition == "temperature_below":
                 text = f"down to {value:.0f} °C"
             elif condition == "temperature_above":
                 text = f"up to {value:.0f} °C"
+            elif condition == "sunshine":
+                hours = self.rule.window // timedelta(hours=1)
+                text = f"{value:.1f} h of sunshine per {hours}h"
             else:
                 text = f"CAPE to {value:.0f} J/kg"
             parts.append(text)
@@ -230,7 +237,16 @@ def _window(
         present = [(v, d) for v, d in hours if v is not None]
         if not present:
             return None
+        totalled = rule.mean or condition == "sunshine"
+        if totalled and len(present) < rule.window // timedelta(hours=1):
+            return None  # cut short by the horizon or the forecast's end: a sum or mean of part of it misleads
         value, direction = (max if highest else min)(present, key=lambda p: p[0])
+        if condition == "sunshine":  # seconds per hour, summed to hours
+            value = sum(v for v, _ in present) / 3600
+        elif rule.mean:
+            value = sum(v for v, _ in present) / len(present)
+        if totalled:
+            direction = None  # no one hour's direction stands for the window
         if (value < threshold) if highest else (value > threshold):
             return None
         values[condition] = value

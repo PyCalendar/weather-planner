@@ -259,3 +259,137 @@ def test_alerts_write_puts_them_in_the_calendar(
     assert {str(t.component["SUMMARY"]) for t in collection.tasks()} == {"enjoy it", "close hatches"}
     assert cli.main(["--config", str(f), "alerts", "--write"]) == 0
     assert "created" not in capsys.readouterr().out
+
+
+WATCH_CONFIG = """
+default_place: home
+watch: [home, cabin]
+places:
+  home: {position: [60.39, 5.32], alerts: [calm]}
+  cabin: {position: [60.0, 5.0], alerts: [rain]}
+  old: {position: [43.2, 27.9], alerts: []}
+alerts:
+  calm:
+    gust: 0
+    task: enjoy it
+  rain:
+    rain: 0
+    probability: 0.01
+    event: false
+    task: close hatches
+"""
+
+
+def test_alerts_command_checks_every_watched_place_with_its_own_alerts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)
+    f = tmp_path / "c.yaml"
+    f.write_text(WATCH_CONFIG)
+    assert cli.main(["--config", str(f), "alerts", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [(p["place"], {a["name"] for a in p["alerts"]}) for p in out["places"]] == [
+        ("home", {"calm"}),
+        ("cabin", {"rain"}),
+    ]
+    assert cli.main(["--config", str(f), "alerts", "cabin", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["place"] == "cabin"  # one place: as before
+    assert cli.main(["--config", str(f), "alerts"]) == 0
+    text = capsys.readouterr().out
+    assert "home:" in text
+    assert "cabin:" in text
+
+
+def test_alerts_write_clears_a_place_without_alerts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    from contextlib import contextmanager
+
+    from calendaring import Backend, Component, Workspace
+
+    from weather_planner.calendar import Calendars
+
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)
+    backend = Backend.open(str(tmp_path))
+    Workspace([backend])
+    collection = backend.create_collection("w", components={Component.EVENT, Component.TASK})
+
+    @contextmanager
+    def fake_open(section: str | None = None) -> Any:
+        yield Calendars(events=collection, tasks=collection)
+
+    monkeypatch.setattr(cli, "open_calendars", fake_open)
+    f = tmp_path / "c.yaml"
+    f.write_text(WATCH_CONFIG)
+    assert cli.main(["--config", str(f), "alerts", "--write"]) == 0
+    assert {str(t.component["SUMMARY"]) for t in collection.tasks()} == {"enjoy it", "close hatches"}
+    # the boat moves away from home: its items go, the cabin's stay
+    f.write_text(WATCH_CONFIG.replace("alerts: [calm]", "alerts: []"))
+    assert cli.main(["--config", str(f), "alerts", "--write"]) == 0
+    assert "deleted" in capsys.readouterr().out
+    assert {str(t.component["SUMMARY"]) for t in collection.tasks()} == {"close hatches"}
+
+
+def test_a_failing_place_does_not_stop_the_others(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    from contextlib import contextmanager
+
+    from calendaring import Backend, Component, Workspace
+
+    from weather_planner.calendar import Calendars
+
+    class Failing(FakeClient):
+        def forecast(self, lat: float, lon: float, models: Any, days: int) -> Forecast:
+            if lat == 60.0:
+                raise ValueError("Open-Meteo error: cabin is down")
+            return super().forecast(lat, lon, models, days)
+
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)
+    monkeypatch.setattr(cli, "Client", lambda: Failing(forecast_json, ensemble_json, marine_json))
+    backend = Backend.open(str(tmp_path))
+    Workspace([backend])
+    collection = backend.create_collection("w", components={Component.EVENT, Component.TASK})
+
+    @contextmanager
+    def fake_open(section: str | None = None) -> Any:
+        yield Calendars(events=collection, tasks=collection)
+
+    monkeypatch.setattr(cli, "open_calendars", fake_open)
+    f = tmp_path / "c.yaml"
+    f.write_text(WATCH_CONFIG)
+    assert cli.main(["--config", str(f), "alerts", "--write"]) == 1
+    captured = capsys.readouterr()
+    assert "cabin: Open-Meteo error: cabin is down" in captured.err
+    assert {str(t.component["SUMMARY"]) for t in collection.tasks()} == {"enjoy it"}  # home still synced
+
+
+def test_a_single_failing_place_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Down:
+        def forecast(self, *args: Any, **kwargs: Any) -> Forecast:
+            raise ValueError("Open-Meteo error: down")
+
+    monkeypatch.setattr(cli, "Client", Down)
+    f = tmp_path / "c.yaml"
+    f.write_text(WATCH_CONFIG)
+    assert cli.main(["--config", str(f), "alerts", "home", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "down" in captured.err

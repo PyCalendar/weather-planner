@@ -108,7 +108,13 @@ def _point(value: Any, what: str) -> tuple[float, float]:
     return (lat, lon)
 
 
+PLACE_KEYS = {"position", "forecast_point", "shelter", "swell_exposure", "comfortable_with", "holding", "depth"}
+
+
 def parse_place(name: str, data: dict[str, Any]) -> Place:
+    unknown = set(data) - PLACE_KEYS
+    if unknown:
+        raise ValueError(f"place {name}: unknown key(s) {', '.join(sorted(map(str, unknown)))}")
     position = _point(data.get("position"), f"place {name}: position")
     forecast_point = (
         _point(data["forecast_point"], f"place {name}: forecast_point") if "forecast_point" in data else position

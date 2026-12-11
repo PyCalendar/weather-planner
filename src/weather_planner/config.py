@@ -33,8 +33,11 @@ CONDITIONS: dict[str, Callable[[Any], float]] = {
     "temperature_above": lambda v: parse_amount(v, "°C"),
     "cape": lambda v: parse_amount(v, "J/kg"),
     "waves": lambda v: parse_amount(v, "m"),
+    "sunshine": lambda v: _sunshine_hours(v),
 }
-_SETTINGS = {"probability", "worst", "window", "horizon", "lead", "event", "task", "direction"}
+_SETTINGS = {"probability", "worst", "window", "horizon", "lead", "event", "task", "direction", "mean"}
+# Conditions taken hour by hour from the forecast models, which `mean` may average over the window
+HOURLY = ("wind", "gust", "effective_gust", "temperature_below", "temperature_above", "cape")
 WIND_CONDITIONS = ("effective_gust", "gust", "wind")
 # Conditions a direction applies to; an alert reports the direction of the first one it has
 DIRECTIONAL = (*WIND_CONDITIONS, "waves")
@@ -47,7 +50,15 @@ MANAGED_PROPERTIES = {
     "DUE", "DURATION", "TRANSP", "STATUS", "COMPLETED", "PERCENT-COMPLETE", "RRULE", "RDATE", "EXDATE",
     "RECURRENCE-ID",
 }  # fmt: skip
-_TOP_LEVEL = {"config_section", "default_place", "places", "units", "horizon", "alerts"}
+_TOP_LEVEL = {"config_section", "default_place", "watch", "places", "units", "horizon", "alerts"}
+
+
+def _sunshine_hours(value: Any) -> float:
+    """Hours of sunshine, from a duration ('2h', '90m'; a bare number is hours)."""
+    try:
+        return parse_duration(value) / timedelta(hours=1)
+    except ValueError as e:
+        raise ValueError(f"sunshine: {e}") from None
 
 
 def default_path() -> Path:
@@ -76,6 +87,7 @@ class AlertRule:
     event_properties: dict[str, Any] = field(default_factory=dict)
     task_properties: dict[str, Any] = field(default_factory=dict)
     direction: Sector | None = None  # only wind (and waves) from here count
+    mean: bool = False  # the window's mean of the hourly conditions instead of its worst hour
 
 
 def parse_alert(name: str, data: Any, horizon: timedelta = DEFAULT_HORIZON) -> AlertRule:
@@ -113,6 +125,12 @@ def parse_alert(name: str, data: Any, horizon: timedelta = DEFAULT_HORIZON) -> A
             rule.direction = Sector.parse(str(data["direction"]))
         except ValueError as e:
             raise ValueError(f"alert {name}: direction: {e}") from None
+    if "mean" in data:
+        if not isinstance(data["mean"], bool):
+            raise ValueError(f"alert {name}: mean must be true or false")
+        rule.mean = data["mean"]
+        if rule.mean and not set(conditions) <= set(HOURLY):
+            raise ValueError(f"alert {name}: mean only applies to {', '.join(HOURLY)}")
     if "worst" in data:
         worst = data["worst"]
         if isinstance(worst, bool) or not isinstance(worst, int) or worst < 1:
@@ -179,6 +197,21 @@ class Config:
     config_section: str | None = None
     wind_unit: str = "m/s"
     alerts: dict[str, AlertRule] = field(default_factory=dict)
+    watch: list[str] = field(default_factory=list)  # places checked when none is given
+    place_alerts: dict[str, list[str]] = field(default_factory=dict)  # by place; a place without: all
+
+    def watched(self) -> list[str]:
+        """The places to check when none is given: ``watch``, else the default place."""
+        if self.watch:
+            return list(self.watch)
+        return [self.default_place] if self.default_place else []
+
+    def rules_for(self, place: str) -> list[AlertRule]:
+        """The alerts that apply to *place*: those it lists, or all of them."""
+        names = self.place_alerts.get(place)
+        if names is None:
+            return list(self.alerts.values())
+        return [self.alerts[n] for n in names]
 
     def resolve_place(self, spec: str) -> Place:
         """A configured place by name, or an ad-hoc one from 'LAT,LON'."""
@@ -217,17 +250,44 @@ def load_config(path: str | Path | None = None) -> Config:
     places_raw = _mapping(raw, "places")
     for name in places_raw:
         _check_name("place", name)
-    places = {name: parse_place(name, data or {}) for name, data in places_raw.items()}
+    places = {
+        name: parse_place(name, {k: v for k, v in (data or {}).items() if k != "alerts"})
+        for name, data in places_raw.items()
+    }
     default = raw.get("default_place")
     if default is not None and default not in places:
         raise ValueError(f"default_place {default!r} is not among the configured places")
     wind_unit = check_wind_unit(_mapping(raw, "units").get("wind", "m/s"))
     horizon = parse_duration(raw["horizon"]) if "horizon" in raw else DEFAULT_HORIZON
     alerts = {name: parse_alert(name, data, horizon) for name, data in _mapping(raw, "alerts").items()}
+    place_alerts: dict[str, list[str]] = {}
+    for name, data in places_raw.items():
+        if "alerts" not in (data or {}):
+            continue
+        names = _names(data["alerts"], f"place {name}: alerts")
+        missing = [n for n in names if n not in alerts]
+        if missing:
+            raise ValueError(f"place {name}: alerts: no alert named {', '.join(map(repr, missing))}")
+        place_alerts[name] = names
+    watch = _names(raw.get("watch") or [], "watch")
+    missing = [n for n in watch if n not in places]
+    if missing:
+        raise ValueError(f"watch: no place named {', '.join(map(repr, missing))}")
     return Config(
         places=places,
         default_place=default,
         config_section=raw.get("config_section"),
         wind_unit=wind_unit,
         alerts=alerts,
+        watch=watch,
+        place_alerts=place_alerts,
     )
+
+
+def _names(value: Any, what: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{what}: must be a list of names")
+    twice = sorted({v for v in value if value.count(v) > 1})
+    if twice:
+        raise ValueError(f"{what}: {', '.join(map(repr, twice))} given twice")
+    return value

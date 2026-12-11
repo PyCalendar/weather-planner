@@ -14,7 +14,7 @@ from calendaring.errors import CalendaringError
 
 from .alerts import Alert, evaluate, hourly, wave_data_warning
 from .calendar import Report, open_calendars, sync
-from .config import Config, load_config
+from .config import AlertRule, Config, load_config
 from .openmeteo import DEFAULT_MODELS, UNITS, Client, Ensemble, Forecast, Marine, value_at, window_indices
 from .places import Place, compass_name
 from .probability import probability_exceeds
@@ -199,46 +199,65 @@ def print_alerts(alerts: list[Alert]) -> None:
             print(f"  task:  {a.task} (due {_time(a.task_due)})")
 
 
-def cmd_alerts(args: argparse.Namespace) -> int:
-    try:
-        config, place = _config_and_place(args)
-        if not config.alerts:
-            raise ValueError("no alerts configured")
-    except (KeyError, ValueError) as e:
-        print(e.args[0] if e.args else e, file=sys.stderr)
-        return 2
-    rules = list(config.alerts.values())
+def _place_alerts(client: Client, place: Place, rules: list[AlertRule], wind_unit: str, now: datetime) -> list[Alert]:
+    """The alerts *rules* give at *place*; raises ValueError when the forecast fails."""
+    if not rules:
+        return []
     horizon = max(r.horizon for r in rules)
     days = forecast_days(-(-horizon // timedelta(hours=1)))
-    client = Client()
     lat, lon = place.forecast_point
-    try:
-        fc = client.forecast(lat, lon, models=list(DEFAULT_MODELS), days=days)
-        ens = client.ensemble(lat, lon, days=days) if any("rain" in r.conditions for r in rules) else None
-        marine = client.marine(lat, lon, days=days) if any("waves" in r.conditions for r in rules) else None
-    except ValueError as e:
-        print(e, file=sys.stderr)
-        return 1
-    now = _now()
+    fc = client.forecast(lat, lon, models=list(DEFAULT_MODELS), days=days)
+    ens = client.ensemble(lat, lon, days=days) if any("rain" in r.conditions for r in rules) else None
+    marine = client.marine(lat, lon, days=days) if any("waves" in r.conditions for r in rules) else None
     if marine is not None:
         warning = wave_data_warning(marine, now, max(r.horizon for r in rules if "waves" in r.conditions))
         if warning:
-            print(f"warning: {warning}", file=sys.stderr)
-    alerts = [a for r in rules for a in evaluate(r, place, fc, ens, now, config.wind_unit, marine)]
+            print(f"warning: {place.name}: {warning}", file=sys.stderr)
+    return [a for r in rules for a in evaluate(r, place, fc, ens, now, wind_unit, marine)]
+
+
+def cmd_alerts(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        if not config.alerts:
+            raise ValueError("no alerts configured")
+        specs = [args.place] if args.place else config.watched()
+        if not specs:
+            raise ValueError("no place given, and neither watch nor default_place configured")
+        places = [(config.resolve_place(spec), config.rules_for(spec)) for spec in specs]
+    except (KeyError, ValueError) as e:
+        print(e.args[0] if e.args else e, file=sys.stderr)
+        return 2
+    client = Client()
+    now = _now()
+    found = []
+    failed = False
+    for place, rules in places:  # one place's failure leaves the others' calendar items current
+        try:
+            found.append((place, _place_alerts(client, place, rules, config.wind_unit, now)))
+        except ValueError as e:
+            print(f"{place.name}: {e}" if len(places) > 1 else e, file=sys.stderr)
+            failed = True
+    if not found:
+        return 1
     if args.json:
-        json.dump({"place": place.name, "alerts": [a.to_json() for a in alerts]}, sys.stdout, indent=1)
+        output = [{"place": place.name, "alerts": [a.to_json() for a in alerts]} for place, alerts in found]
+        json.dump(output[0] if len(places) == 1 else {"places": output}, sys.stdout, indent=1)
         print()
     else:
-        print_alerts(alerts)
+        for place, alerts in found:
+            if len(places) > 1:
+                print(f"{place.name}:")
+            print_alerts(alerts)
     if args.write:
         try:
             with open_calendars(config.config_section) as calendars:
-                report = sync(calendars, place, alerts, now)
+                for place, alerts in found:
+                    print_report(sync(calendars, place, alerts, now), sys.stderr if args.json else sys.stdout)
         except (CalendaringError, ValueError) as e:
             print(f"calendar: {e}", file=sys.stderr)
             return 1
-        print_report(report, sys.stderr if args.json else sys.stdout)
-    return 0
+    return 1 if failed else 0
 
 
 def print_report(report: Report, file: Any) -> None:

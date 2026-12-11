@@ -27,6 +27,7 @@ FORECAST_VARIABLES = (
     "wind_speed_10m",
     "wind_direction_10m",
     "wind_gusts_10m",
+    "sunshine_duration",
 )
 ENSEMBLE_VARIABLES = ("precipitation", "wind_gusts_10m", "wind_speed_10m")
 MARINE_VARIABLES = (
@@ -39,7 +40,7 @@ MARINE_VARIABLES = (
 )
 # Values stamped with the *end* of the hour they cover (a sum or maximum over the
 # preceding hour), as opposed to instantaneous values at the stamp.
-PRECEDING_HOUR = frozenset({"precipitation", "snowfall", "rain", "showers", "wind_gusts_10m"})
+PRECEDING_HOUR = frozenset({"precipitation", "snowfall", "rain", "showers", "wind_gusts_10m", "sunshine_duration"})
 # Summed over a window; everything else is compared hour by hour.
 ACCUMULATED = frozenset({"precipitation", "snowfall", "rain", "showers"})
 UNITS = {

@@ -103,8 +103,29 @@ alert.
 
 ## Alerts
 
-Alerts are checked for one place: the default place, or the one given on
-the command line.
+Alerts are checked for the place given on the command line or, without
+one, for every place in `watch` (default: the default place). A place
+may list the alerts that apply to it; without such a list all of them do.
+An empty list makes a run remove the place's remaining items from the
+calendar, e.g. after leaving it.
+
+```yaml
+watch: [boat, home]
+places:
+  boat: {position: [43.21, 27.87], alerts: [frost]}
+  home: {position: [59.96, 10.88], alerts: [rain, frost]}
+  old-harbour: {position: [43.19, 27.92], alerts: []}
+alerts:
+  rain: {rain: 1 mm}
+  frost: {temperature_below: 0}
+```
+
+A name in `watch` or in a place's list may be given only once. If one
+place's forecast fails, the others are still checked and written, and
+the run exits with 1.
+
+With several places, `--json` gives `{"places": [{"place": ..., "alerts":
+[...]}, ...]}`; with one, that place's object as before.
 
 ```yaml
 horizon: 48h                  # how far ahead to look; default for all alerts
@@ -129,16 +150,25 @@ Conditions, all of which must hold within a window (make two alerts for
 "either"): `wind`, `gust`, `effective_gust` (a number in m/s, or with a
 unit: `25 kn`, `90 km/h`, `7 bft` meaning force 7 or more), `rain` (mm,
 with `probability`, default 0.5), `temperature_below`, `temperature_above`
-(°C), `cape` (J/kg) and `waves` (significant wave height in m, from the
-marine forecast at the place's `forecast_point`). Thresholds are inclusive.
+(°C), `cape` (J/kg), `waves` (significant wave height in m, from the
+marine forecast at the place's `forecast_point`) and `sunshine` (hours of
+sunshine in the window, e.g. `2h` or `90m`). Thresholds are inclusive.
 
 Settings: `window` (1h-24h, default 3h), `horizon` (up to 16d), `lead`,
 `event` (true by default, false, a summary, or a mapping of properties),
 `task` (a summary, or a mapping of properties with a `summary`; no task
-without it), `worst`, and `direction`: a sector such as `135-225` or
-`315-45`, clockwise and inclusive, outside which wind (for `wind`,
-`gust` and `effective_gust`) and waves (for `waves`, by the wave
-direction) do not count.
+without it), `worst`, `mean` (true: the mean over the window of the
+wind, gust, temperature or CAPE conditions instead of the worst hour,
+e.g. a whole day's mean temperature with `window: 24h`), and
+`direction`: a sector such as `135-225` or `315-45`, clockwise and
+inclusive, outside which wind (for `wind`, `gust` and `effective_gust`)
+and waves (for `waves`, by the wave direction) do not count; with
+`mean`, an hour of wind from outside the sector counts as calm.
+
+A `mean` or `sunshine` alert only looks at whole windows: one cut short
+by the horizon or the end of the forecast does not count, since part of
+a day says little about its mean. Such an alert reports no wind
+direction.
 
 For a harbour, put `forecast_point` out at sea and alert on the waves
 outside that make the harbour uncomfortable. The one point serves the
@@ -177,7 +207,10 @@ The forecast models disagree. Each condition looks at the `worst`-th worst
 model: 1 (the default) alerts if any model says so, 2 ignores the single
 most pessimistic model, and so on. With fewer models than that, the least
 bad one counts. The marine forecast has only one model, so `worst` does
-not apply to `waves`. The effective gust combines the `worst`-th strongest gust
+not apply to `waves`. For `mean` and `sunshine`, each hour takes the
+`worst`-th worst model, and those hours are averaged or summed; for
+`sunshine` the worst model is the sunniest one, so `worst: 2` ignores
+the sunniest. The effective gust combines the `worst`-th strongest gust
 with the `worst`-th least sheltered direction, even when they come from
 different models. Rain is taken from the ensemble instead, as the share of
 members with more than the given amount in the window.

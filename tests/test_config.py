@@ -137,6 +137,10 @@ def test_defaults_without_alerts(tmp_path: Path) -> None:
         ("{gust: 20, task: {summary: x, priority: yes}}", "PRIORITY"),
         ("{gust: 20, task: {summary: x, priority: 10}}", "PRIORITY"),
         ("{gust: 20, task: x, event: {summary: false, class: PRIVATE}}", "event"),
+        ("{gust: 20, mean: 1}", "mean"),
+        ("{rain: 1, mean: true}", "mean"),
+        ("{sunshine: 2h, mean: true}", "mean"),
+        ("{sunshine: -1h}", "sunshine"),
     ],
 )
 def test_bad_alert_rejected(tmp_path: Path, alert: str, message: str) -> None:
@@ -202,3 +206,65 @@ def test_task_and_event_may_set_other_properties(tmp_path: Path) -> None:
     assert (a.event, a.event_properties) == (True, {"CLASS": "PRIVATE"})
     assert (b.task, b.task_properties) == ("secure the deck", {})
     assert (b.event, b.event_properties) == ("windy", {"PRIORITY": 5})
+
+
+def test_mean_and_sunshine(tmp_path: Path) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text("alerts:\n  frost: {temperature_below: -3, window: 24h, mean: true}\n  sun: {sunshine: 90m}\n")
+    cfg = load_config(f)
+    assert cfg.alerts["frost"].mean is True
+    assert cfg.alerts["sun"].mean is False
+    assert cfg.alerts["sun"].conditions == {"sunshine": 1.5}
+
+
+PLACES = """
+default_place: home
+watch: [boat, home]
+places:
+  home: {position: [59.9, 10.8], alerts: [rain]}
+  boat: {position: [43.2, 27.9], alerts: [frost, rain]}
+  old: {position: [43.1, 27.9], alerts: []}
+  any: {position: [1, 2]}
+alerts:
+  rain: {rain: 1}
+  frost: {temperature_below: -3}
+"""
+
+
+def test_alerts_per_place(tmp_path: Path) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(PLACES)
+    cfg = load_config(f)
+    assert cfg.watched() == ["boat", "home"]
+    assert [r.name for r in cfg.rules_for("home")] == ["rain"]
+    assert [r.name for r in cfg.rules_for("boat")] == ["frost", "rain"]
+    assert cfg.rules_for("old") == []
+    assert [r.name for r in cfg.rules_for("any")] == ["rain", "frost"]  # no list: all of them
+    assert [r.name for r in cfg.rules_for("1,2")] == ["rain", "frost"]  # ad hoc coordinates too
+
+
+def test_watch_defaults_to_the_default_place(tmp_path: Path) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text("default_place: home\nplaces:\n  home: {position: [1, 2]}\n")
+    assert load_config(f).watched() == ["home"]
+    f.write_text("places:\n  home: {position: [1, 2]}\n")
+    assert load_config(f).watched() == []
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("places:\n  a: {position: [1, 2], alerts: [nope]}\n", "nope"),
+        ("places:\n  a: {position: [1, 2], alerts: rain}\n", "list"),
+        ("watch: [nowhere]\nplaces:\n  a: {position: [1, 2]}\n", "nowhere"),
+        ("watch: a\nplaces:\n  a: {position: [1, 2]}\n", "list"),
+        ("watch: [a, a]\nplaces:\n  a: {position: [1, 2]}\n", "twice"),
+        ("places:\n  a: {position: [1, 2], alerts: [r, r]}\nalerts:\n  r: {rain: 1}\n", "twice"),
+        ("places:\n  a: {position: [1, 2], alert: [r]}\nalerts:\n  r: {rain: 1}\n", "alert"),
+    ],
+)
+def test_bad_place_alerts_rejected(tmp_path: Path, text: str, message: str) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(text)
+    with pytest.raises(ValueError, match=message):
+        load_config(f)

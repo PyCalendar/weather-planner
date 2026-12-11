@@ -262,3 +262,53 @@ def test_wave_data_warning() -> None:
     assert wave_data_warning(marine(1.0), T0, horizon) is None
     assert "no wave data" in (wave_data_warning(marine([None] * 24), T0, horizon) or "")
     assert "ends" in (wave_data_warning(marine(1.0, hours=12), T0, horizon) or "")
+
+
+def test_mean_averages_the_window_instead_of_the_worst_hour() -> None:
+    temps = [-10.0] * 12 + [2.0] * 12  # mean -4
+    fc = forecast(a={"temperature_2m": temps})
+    [alert] = evaluate(rule(temperature_below=-3, window="24h", mean=True, horizon="24h"), OPEN, fc, None, T0)
+    assert alert.values["temperature_below"] == pytest.approx(-4)
+    assert alert.describe() == "test: averaging -4 °C"
+    mild = forecast(a={"temperature_2m": [-10.0] * 12 + [5.0] * 12})  # mean -2.5, coldest hour -10
+    assert not evaluate(rule(temperature_below=-3, window="24h", mean=True, horizon="24h"), OPEN, mild, None, T0)
+    assert evaluate(rule(temperature_below=-3, window="24h", horizon="24h"), OPEN, mild, None, T0)
+
+
+def test_mean_takes_the_worst_model_hour_by_hour() -> None:
+    fc = forecast(a={"wind_speed_10m": [20.0, 0.0, 0.0] * 8}, b={"wind_speed_10m": [0.0, 20.0, 20.0] * 8})
+    [alert] = evaluate(rule(wind=19, mean=True), OPEN, fc, None, T0)
+    assert alert.values["wind"] == pytest.approx(20)
+
+
+def sunny(hours: list[float], total: int = 24) -> Forecast:
+    """Hours of sunshine for the hours from T0 on; Open-Meteo stamps them at the end of the hour, in seconds."""
+    seconds = [0.0] + [h * 3600 for h in hours] + [0.0] * (total - len(hours) - 1)
+    return forecast(total, a={"sunshine_duration": seconds})
+
+
+def test_sunshine_sums_the_hours_of_sun_in_the_window() -> None:
+    [alert] = evaluate(rule(sunshine="2h"), OPEN, sunny([1, 1, 0]), None, T0)
+    assert (alert.start, alert.end) == (T0, T0 + timedelta(hours=3))
+    assert alert.values["sunshine"] == pytest.approx(2)
+    assert alert.describe() == "test: 2.0 h of sunshine per 3h"
+    assert not evaluate(rule(sunshine="2h"), OPEN, sunny([1, 0.5, 0]), None, T0)
+    assert not evaluate(rule(sunshine="2h"), OPEN, forecast(a={}), None, T0)  # no data: no alert
+
+
+def test_mean_and_sunshine_skip_a_window_cut_short() -> None:
+    # cold nights, mild days: no whole day averages below -3, but the night alone does
+    temps = ([-10.0] * 10 + [3.0] * 14) * 3
+    fc = forecast(72, a={"temperature_2m": temps})
+    frost = rule(temperature_below=-3, window="24h", mean=True, horizon="48h")
+    assert evaluate(frost, OPEN, fc, None, T0 + timedelta(hours=10)) == []  # the last window ends at 10:00
+    short = forecast(10, a={"temperature_2m": -10.0})  # the forecast ends early
+    assert evaluate(rule(temperature_below=-3, window="24h", mean=True), OPEN, short, None, T0) == []
+    assert evaluate(rule(sunshine="1h", horizon="2h"), OPEN, sunny([1, 1, 1]), None, T0) == []
+
+
+def test_mean_reports_no_direction() -> None:
+    fc = forecast(a={"wind_speed_10m": 20.0, "wind_direction_10m": 180.0})
+    [alert] = evaluate(rule(wind=19, mean=True), OPEN, fc, None, T0)
+    assert alert.direction is None
+    assert "from" not in alert.describe()
