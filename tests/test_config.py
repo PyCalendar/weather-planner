@@ -283,3 +283,33 @@ def test_mean_goes_with_aurora_and_darkness(tmp_path: Path) -> None:
     rule = load_config(f).alerts["a"]
     assert rule.mean is True
     assert rule.conditions == {"aurora": 2, "sun_below": -12, "cloud_cover_below": 30}
+
+
+def test_follow(tmp_path: Path) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text("alerts:\n  rain: {rain: 1}\nfollow: {alerts: [rain], snap: 10 km, min_stay: 2h}\n")
+    follow = load_config(f).follow
+    assert follow is not None
+    assert (follow.alerts, follow.snap_km, follow.min_stay) == (["rain"], 10, timedelta(hours=2))
+    f.write_text("alerts:\n  rain: {rain: 1}\nfollow: {alerts: [rain]}\n")
+    follow = load_config(f).follow
+    assert follow is not None
+    assert (follow.snap_km, follow.min_stay) == (25, timedelta(hours=3))
+    assert load_config(tmp_path / "none.yaml").follow is None
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("follow: {alerts: [nope]}", "nope"),
+        ("follow: {alerts: rain}", "list"),
+        ("follow: {snap: 10}", "alerts"),
+        ("follow: {alerts: [], colour: red}", "colour"),
+        ("follow: [rain]", "mapping"),
+    ],
+)
+def test_bad_follow_rejected(tmp_path: Path, text: str, message: str) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(f"alerts:\n  rain: {{rain: 1}}\n{text}\n")
+    with pytest.raises(ValueError, match=message):
+        load_config(f)

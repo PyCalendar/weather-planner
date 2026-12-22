@@ -16,6 +16,7 @@ from typing import Any
 import icalendar
 import yaml
 
+from .itinerary import DEFAULT_MIN_STAY, DEFAULT_SNAP_KM
 from .places import Place, Sector, parse_place
 from .units import check_wind_unit, parse_amount, parse_duration, parse_speed
 
@@ -56,7 +57,8 @@ MANAGED_PROPERTIES = {
     "DUE", "DURATION", "TRANSP", "STATUS", "COMPLETED", "PERCENT-COMPLETE", "RRULE", "RDATE", "EXDATE",
     "RECURRENCE-ID",
 }  # fmt: skip
-_TOP_LEVEL = {"config_section", "default_place", "watch", "places", "units", "horizon", "alerts"}
+_TOP_LEVEL = {"config_section", "default_place", "watch", "places", "units", "horizon", "alerts", "follow"}
+_FOLLOW_KEYS = {"alerts", "snap", "min_stay"}
 
 
 def _within(value: float, low: float, high: float, what: str, unit: str) -> float:
@@ -205,6 +207,37 @@ def _properties(name: str, what: str, kind: type[icalendar.Component], data: dic
 
 
 @dataclass
+class Follow:
+    """Alerts for wherever the calendar's itinerary puts the user (see the itinerary module)."""
+
+    alerts: list[str]
+    snap_km: float = DEFAULT_SNAP_KM
+    min_stay: timedelta = DEFAULT_MIN_STAY
+
+
+def parse_follow(data: Any, alerts: dict[str, AlertRule]) -> Follow:
+    if not isinstance(data, dict):
+        raise ValueError("follow must be a mapping")
+    unknown = set(data) - _FOLLOW_KEYS
+    if unknown:
+        raise ValueError(f"follow: unknown key(s) {', '.join(sorted(map(str, unknown)))}")
+    if "alerts" not in data:
+        raise ValueError("follow: alerts is missing (the alerts for wherever the calendar puts you)")
+    names = _names(data["alerts"], "follow: alerts")
+    missing = [n for n in names if n not in alerts]
+    if missing:
+        raise ValueError(f"follow: alerts: no alert named {', '.join(map(repr, missing))}")
+    follow = Follow(names)
+    if "snap" in data:
+        follow.snap_km = parse_amount(data["snap"], "km")
+        if follow.snap_km < 0:
+            raise ValueError("follow: snap must not be negative")
+    if "min_stay" in data:
+        follow.min_stay = parse_duration(data["min_stay"])
+    return follow
+
+
+@dataclass
 class Config:
     places: dict[str, Place] = field(default_factory=dict)
     default_place: str | None = None
@@ -213,10 +246,11 @@ class Config:
     alerts: dict[str, AlertRule] = field(default_factory=dict)
     watch: list[str] = field(default_factory=list)  # places checked when none is given
     place_alerts: dict[str, list[str]] = field(default_factory=dict)  # by place; a place without: all
+    follow: Follow | None = None
 
     def watched(self) -> list[str]:
-        """The places to check when none is given: ``watch``, else the default place."""
-        if self.watch:
+        """The places to check when none is given: ``watch``, else the default place (unless following the calendar)."""
+        if self.watch or self.follow:
             return list(self.watch)
         return [self.default_place] if self.default_place else []
 
@@ -295,6 +329,7 @@ def load_config(path: str | Path | None = None) -> Config:
         alerts=alerts,
         watch=watch,
         place_alerts=place_alerts,
+        follow=parse_follow(raw["follow"], alerts) if raw.get("follow") is not None else None,
     )
 
 

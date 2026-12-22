@@ -97,7 +97,7 @@ weather-planner forecast home --json          # for scripts and AI assistants
 weather-planner alerts                        # alerts for the default place
 weather-planner alerts --json
 weather-planner alerts --write                # and put them in the calendar
-weather-planner sky 2026-12-22 2027-01-01     # the sky at the default place, in local time
+weather-planner sky 2026-12-22 2027-01-01     # the sky where you are (see follow), in local time
 weather-planner sky 2026-12-22 --place home --no-twilight
 weather-planner sky 2026-12-22 2027-01-01 --write   # and put it in the calendar
 weather-planner sky 2026-12-22 2027-01-01 --place home --clear   # gone from home
@@ -161,6 +161,61 @@ alerts:
 A name in `watch` or in a place's list may be given only once. If one
 place's forecast fails, the others are still checked and written, and
 the run exits with 1.
+
+### Following the calendar
+
+The places in `watch` stay put, like a boat left in a marina. For the
+user, who travels, `follow` lets the calendar say where they will be:
+
+```yaml
+default_place: home          # where the user is before the first move found
+follow:
+  alerts: [rain, snow]       # the alerts that go with the user
+  snap: 25 km                # a point this close to a configured place is that place (default 25 km)
+  min_stay: 3h               # shorter stays are stops on the way (default 3h)
+```
+
+Every event with a `GEO` (weather-planner's own excepted) is a move: when
+it ends, the user is at that point. So each leg of a trip should carry
+its destination's GEO, the last one where the user stays, not the
+airport. A point within `snap` of a configured place (other than those
+in `watch`: a boat at the place stays its own) is that place, so
+an errand in town is no move; one further from all of them becomes a
+place of its own, named after the destination in the event's `LOCATION`
+(the part after `->` or `→`, if any). A stay shorter than `min_stay`, from
+arriving to the start of the next leg, counts as still being at the
+previous place. The calendar is read back 90 days
+for the move that brought the user to where they are.
+
+Each place on the itinerary within the alerts' horizon gets the `follow`
+alerts (or, for a configured place, its own `alerts` list: an aurora at
+Kp 2 is worth an alert in Tromsø, not in Oslo), cut to the time the user
+is there; a task still falls due before
+the alert, at the previous place, which is the point of it. A place both
+watched and on the itinerary gets both sets of alerts. With `follow`,
+`watch` no longer defaults to the default place, and `sky` without
+`--place` follows the itinerary too.
+
+An all-day event with a GEO is a stay from its first day; a recurring
+one is a move at each occurrence.
+
+`sky --write` without `--place` also deletes its sky events on those
+dates from wherever the itinerary no longer puts the user, so a changed
+or cancelled trip takes its sunrises along.
+
+Not handled yet:
+
+* **A one-way trip that was really a round trip.** Any event with a GEO
+  further than `snap` from where the user is counts as going there, until
+  the next event with a GEO. A concert or a day trip 40 km away with no
+  "back home" event moves the user (alerts, sky and all) to the concert
+  hall for days. `min_stay` cannot help, since it only drops a stop that
+  another move follows. Until this is settled, give such an event no
+  GEO, or add the trip home. Ideas: an event shorter than `min_stay`
+  with no move in the next day counts as a round trip; or only events
+  marked as travel (a category) count as moves.
+* **A trip removed from the calendar** leaves the alerts already written
+  for its places until they pass.
 
 With several places, `--json` gives `{"places": [{"place": ..., "alerts":
 [...]}, ...]}`; with one, that place's object as before.

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import icalendar
 import pytest
 from calendaring import Backend, Component, SyncEvent, SyncTask, Workspace
 
@@ -327,3 +328,45 @@ def test_an_item_with_the_location_but_no_geo_is_at_the_place(collection: Any) -
     report = sync(both(collection), LAZUR, [alert()], NOW)
     assert report.created == []
     assert len(report.updated) == 2
+
+
+def test_find_moves_reads_geo_events_but_not_our_own(collection: Any) -> None:
+    from weather_planner.calendar import find_moves
+
+    flight = collection.add_event(uid="flight", summary="Flight TOS -> OSL", start=NOW, end=NOW + 2 * H)
+    flight.component.add("GEO", (60.1976, 11.1004))
+    flight.component.add("LOCATION", "TOS -> OSL")
+    flight.save()
+    collection.add_event(uid="plain", summary="no GEO", start=NOW, end=NOW + H).save()
+    sync(both(collection), LAZUR, [alert()], NOW)  # ours carry a GEO too
+    [move] = find_moves(Calendars(events=collection, tasks=collection, searched=[collection]), NOW - H, NOW + 48 * H)
+    assert move.time == NOW + 2 * H  # the arrival
+    assert move.position == pytest.approx((60.1976, 11.1004))
+    assert move.location == "TOS -> OSL"
+
+
+def _geo_event(collection: Any, uid: str, start: Any, end: Any, rrule: str | None = None) -> None:
+    item = collection.add_event(uid=uid, summary=uid, start=start, end=end)
+    item.component.add("GEO", (60.0, 10.0))
+    if rrule:
+        item.component.add("RRULE", icalendar.vRecur.from_ical(rrule))
+    item.save()
+
+
+def test_an_all_day_event_is_an_arrival_on_its_first_day(collection: Any) -> None:
+    from weather_planner.calendar import find_moves
+
+    _geo_event(collection, "stay", date(2026, 11, 14), date(2026, 11, 20))
+    [move] = find_moves(Calendars(events=collection, tasks=collection, searched=[collection]), NOW, NOW + 48 * H)
+    assert move.time == datetime(2026, 11, 14, tzinfo=timezone.utc)
+
+
+def test_a_recurring_event_moves_at_each_occurrence_in_range(collection: Any) -> None:
+    from weather_planner.calendar import find_moves
+
+    first = datetime(2025, 1, 7, 18, tzinfo=timezone.utc)
+    _geo_event(collection, "weekly", first, first + 2 * H, rrule="FREQ=WEEKLY")
+    moves = find_moves(Calendars(events=collection, tasks=collection, searched=[collection]), NOW, NOW + 14 * 24 * H)
+    assert moves
+    assert all(NOW <= m.time for m in moves)
+    assert len(moves) == 2

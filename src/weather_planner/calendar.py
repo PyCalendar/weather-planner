@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -34,6 +34,7 @@ from icalendar_searcher import Searcher
 
 from .alerts import Alert
 from .config import OWN_PREFIX
+from .itinerary import Move
 from .places import Place, distance_km
 from .sky import SkyEvent, summary
 
@@ -366,6 +367,45 @@ def sync(calendars: Calendars, place: Place, alerts: list[Alert], now: datetime)
     return report
 
 
+# --- The itinerary -------------------------------------------------------------
+
+
+def _arrival(c: icalendar.Component) -> datetime:
+    """When the user is at the event's GEO, as an aware datetime: at the end of a timed event
+    (its DTEND, DTSTART + DURATION or DTSTART), on the first day of an all-day one (a stay)."""
+    if not isinstance(c.decoded("DTSTART"), datetime):
+        return datetime.combine(c.decoded("DTSTART"), time(), timezone.utc)
+    if "DTEND" in c:
+        t = c.decoded("DTEND")
+    elif "DURATION" in c:
+        t = c.decoded("DTSTART") + c.decoded("DURATION")
+    else:
+        t = c.decoded("DTSTART")
+    return t if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
+
+
+def find_moves(calendars: Calendars, start: datetime, end: datetime) -> list[Move]:
+    """The events with a GEO in [start, end), weather-planner's own left out, as moves to their GEO.
+
+    A recurring event is a move at each of its occurrences in the range."""
+    searcher = Searcher(event=True, start=start, end=end, expand=True)
+    moves = []
+    for collection in _searched(calendars, calendars.events, Component.EVENT):
+        for item in collection.search(searcher):
+            c = item.component
+            if "GEO" not in c or CATEGORY in [str(x) for x in c.categories]:
+                continue
+            arrival = _arrival(c)
+            if arrival < start:
+                continue  # began and ended before the range: an older move is no news
+            lat, lon = c.decoded("GEO")
+            departure = c.decoded("DTSTART")
+            if not isinstance(departure, datetime) or departure.tzinfo is None:
+                departure = None  # a date, or floating: the arrival will do
+            moves.append(Move(arrival, (float(lat), float(lon)), str(c.get("LOCATION", "")), departure))
+    return moves
+
+
 # --- The sky -------------------------------------------------------------------
 #
 # Sky events (see the sky module) are moments, and carry SKY instead of KEY, so
@@ -385,6 +425,31 @@ def _own_sky(collections: list[Any], place: Place, start: datetime, end: datetim
         and _at_place(item.component, place)
         and start <= item.component.decoded("DTSTART") < end
     ]
+
+
+def prune_sky(
+    calendars: Calendars, keep: list[tuple[str, datetime, datetime]], start: datetime, end: datetime
+) -> Report:
+    """Delete our sky events in [start, end) at a place and time that no (place name, from, to) in *keep* covers.
+
+    After an itinerary change, this takes the sky away from where the user no longer is."""
+    report = Report()
+    searcher = Searcher(event=True, start=start, end=end)
+    searcher.add_property_filter("categories", CATEGORY)
+    for collection in _searched(calendars, calendars.events, Component.EVENT):
+        for item in collection.search(searcher):
+            c = item.component
+            if SKY not in c:
+                continue
+            t = c.decoded("DTSTART")
+            if not start <= t < end:
+                continue
+            name = str(c.get("LOCATION", ""))
+            if any(name == n and s <= t < e for n, s, e in keep):
+                continue
+            report.deleted.append(f"event: {c['SUMMARY']}")
+            item.delete()
+    return report
 
 
 def sync_sky(calendars: Calendars, place: Place, events: list[SkyEvent], start: datetime, end: datetime) -> Report:

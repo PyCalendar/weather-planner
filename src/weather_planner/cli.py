@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,8 +15,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from calendaring.errors import CalendaringError
 
 from .alerts import Alert, evaluate, hourly, wave_data_warning
-from .calendar import Report, open_calendars, sync, sync_sky
+from .calendar import Report, find_moves, open_calendars, prune_sky, sync, sync_sky
 from .config import AlertRule, Config, load_config
+from .itinerary import LOOKBACK, Stay, clip, timeline
 from .openmeteo import DEFAULT_MODELS, UNITS, Client, Ensemble, Forecast, Marine, value_at, window_indices
 from .places import Place, compass_name
 from .probability import probability_exceeds
@@ -25,6 +26,8 @@ from .swpc import KpForecast, fetch_kp
 from .units import to_unit
 
 RAIN_THRESHOLD_MM = 0.1
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+FOREVER = datetime.max.replace(tzinfo=timezone.utc)
 MAX_DAYS = 16
 MAX_HOURS = MAX_DAYS * 24
 
@@ -222,43 +225,114 @@ def _place_alerts(
     return [a for r in rules for a in evaluate(r, place, fc, ens, now, wind_unit, marine, kp)]
 
 
+Spans = list[tuple[datetime, datetime]]
+
+
+@dataclass
+class Target:
+    """A place to check, and its alerts: each with the spans it applies in, or None for all the time."""
+
+    place: Place
+    rules: dict[str, tuple[AlertRule, Spans | None]] = field(default_factory=dict)
+
+    def add(self, rule: AlertRule, span: tuple[datetime, datetime] | None) -> None:
+        _, spans = self.rules.get(rule.name, (rule, []))
+        self.rules[rule.name] = (rule, None if span is None or spans is None else [*spans, span])
+
+    def restrict(self, alerts: list[Alert]) -> list[Alert]:
+        """The parts of *alerts* within their rule's spans."""
+        out = []
+        for a in alerts:
+            spans = self.rules[a.name][1]
+            if spans is None:
+                out.append(a)
+            else:
+                out += [replace(a, start=s, end=e) for s, e in clip(a.start, a.end, spans)]
+        return out
+
+
+def _stays(config: Config, start: datetime, end: datetime) -> list[Stay]:
+    """Where the calendar puts the user from *start* to *end*; raises CalendaringError or ValueError."""
+    assert config.follow is not None
+    with open_calendars(config.config_section) as calendars:
+        moves = find_moves(calendars, start - LOOKBACK, end)
+    fallback = config.places.get(config.default_place) if config.default_place else None
+    # the watched places are fixed things (a boat), not where the user is
+    places = {name: place for name, place in config.places.items() if name not in config.watch}
+    return timeline(moves, places, fallback, start, end, config.follow.snap_km, config.follow.min_stay)
+
+
+def _targets(config: Config, spec: str | None, now: datetime) -> list[Target]:
+    """The places to check, with their alerts; raises KeyError, ValueError or CalendaringError."""
+    if spec is not None:
+        target = Target(config.resolve_place(spec))
+        for rule in config.rules_for(spec):
+            target.add(rule, None)
+        return [target]
+    targets: dict[str, Target] = {}
+    for name in config.watched():
+        target = targets.setdefault(name, Target(config.resolve_place(name)))
+        for rule in config.rules_for(name):
+            target.add(rule, None)
+    if config.follow is not None:
+        # a configured place's own list of alerts, else follow's
+        names = {*config.follow.alerts, *(n for names in config.place_alerts.values() for n in names)}
+        horizon = max((config.alerts[n].horizon for n in names), default=timedelta(0))
+        end = now + horizon
+        for stay in _stays(config, now, end):
+            target = targets.setdefault(stay.place.name, Target(stay.place))
+            # The stays are cut to [now, end); an alert should not be, or its start and end
+            # would move with the clock and every run rewrite it.
+            span = (EPOCH if stay.start <= now else stay.start, FOREVER if stay.end >= end else stay.end)
+            for name in config.place_alerts.get(stay.place.name, config.follow.alerts):
+                target.add(config.alerts[name], span)
+    return list(targets.values())
+
+
 def cmd_alerts(args: argparse.Namespace) -> int:
+    now = _now()
     try:
         config = load_config(args.config)
         if not config.alerts:
             raise ValueError("no alerts configured")
-        specs = [args.place] if args.place else config.watched()
-        if not specs:
-            raise ValueError("no place given, and neither watch nor default_place configured")
-        places = [(config.resolve_place(spec), config.rules_for(spec)) for spec in specs]
+        targets = _targets(config, args.place, now)
+        if not targets and config.follow is not None:
+            print("nowhere on the itinerary, and no default_place: nothing to check", file=sys.stderr)
+            return 0
+        if not targets:
+            raise ValueError("no place given, and neither watch, follow nor default_place configured")
     except (KeyError, ValueError) as e:
         print(e.args[0] if e.args else e, file=sys.stderr)
         return 2
+    except CalendaringError as e:
+        print(f"calendar: {e}", file=sys.stderr)
+        return 1
     client = Client()
-    now = _now()
     found = []
     failed = False
     kp = None
-    if any("aurora" in r.conditions for _, rules in places for r in rules):
+    if any("aurora" in r.conditions for t in targets for r, _ in t.rules.values()):
         try:
             kp = fetch_kp()
         except ValueError as e:  # the places with aurora alerts fail below, leaving their calendar items be
             print(e, file=sys.stderr)
-    for place, rules in places:  # one place's failure leaves the others' calendar items current
+    for target in targets:  # one place's failure leaves the others' calendar items current
+        place = target.place
+        rules = [r for r, _ in target.rules.values()]
         try:
-            found.append((place, _place_alerts(client, place, rules, config.wind_unit, now, kp)))
+            found.append((place, target.restrict(_place_alerts(client, place, rules, config.wind_unit, now, kp))))
         except ValueError as e:
-            print(f"{place.name}: {e}" if len(places) > 1 else e, file=sys.stderr)
+            print(f"{place.name}: {e}" if len(targets) > 1 else e, file=sys.stderr)
             failed = True
     if not found:
         return 1
     if args.json:
         output = [{"place": place.name, "alerts": [a.to_json() for a in alerts]} for place, alerts in found]
-        json.dump(output[0] if len(places) == 1 else {"places": output}, sys.stdout, indent=1)
+        json.dump(output[0] if len(targets) == 1 else {"places": output}, sys.stdout, indent=1)
         print()
     else:
         for place, alerts in found:
-            if len(places) > 1:
+            if len(targets) > 1:
                 print(f"{place.name}:")
             print_alerts(alerts)
     if args.write:
@@ -303,19 +377,41 @@ def cmd_sky(args: argparse.Namespace) -> int:
     try:
         if last < args.frm:
             raise ValueError("the last date is before the first")
-        config, place = _config_and_place(args)
+        config = load_config(args.config)
+        place: Place | None
+        if args.place is None and config.follow is not None:
+            if args.clear:
+                raise ValueError("--clear needs --place")
+            place = None
+        else:
+            config, place = _config_and_place(args)
         tz = _zone(args.tz)
     except (KeyError, ValueError) as e:
         print(e.args[0] if e.args else e, file=sys.stderr)
         return 2
     start, end = local_span(args.frm, last, tz)
-    events = [] if args.clear else sky_events(place.position, start, end, twilight=not args.no_twilight)
-    for ev in events:
-        print(f"{ev.time.astimezone(tz):%Y-%m-%d %H:%M}\t{summary(ev, place.name)}")
+    if place is None:  # follow the calendar
+        try:
+            stays = [(s.place, s.start, s.end) for s in _stays(config, start, end)]
+        except (CalendaringError, ValueError) as e:
+            print(f"calendar: {e}", file=sys.stderr)
+            return 1
+    else:
+        stays = [(place, start, end)]
+    plan = []
+    for where, s0, s1 in stays:
+        events = [] if args.clear else sky_events(where.position, s0, s1, twilight=not args.no_twilight)
+        plan.append((where, events, s0, s1))
+        for ev in events:
+            print(f"{ev.time.astimezone(tz):%Y-%m-%d %H:%M}\t{summary(ev, where.name)}")
     if args.write or args.clear:
         try:
             with open_calendars(config.config_section) as calendars:
-                print_report(sync_sky(calendars, place, events, start, end), sys.stdout)
+                if place is None:  # following: the sky goes away from wherever the user no longer is
+                    keep = [(where.name, s0, s1) for where, _, s0, s1 in plan]
+                    print_report(prune_sky(calendars, keep, start, end), sys.stdout)
+                for where, events, s0, s1 in plan:
+                    print_report(sync_sky(calendars, where, events, s0, s1), sys.stdout)
         except (CalendaringError, ValueError) as e:
             print(f"calendar: {e}", file=sys.stderr)
             return 1
@@ -367,7 +463,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     sk.add_argument("frm", metavar="FROM", type=date.fromisoformat, help="the first date, YYYY-MM-DD")
     sk.add_argument("to", metavar="TO", nargs="?", type=date.fromisoformat, help="the last date (default: FROM)")
-    sk.add_argument("--place", help="a configured place, or LAT,LON (default: default_place)")
+    sk.add_argument(
+        "--place",
+        help="a configured place, or LAT,LON (default: where the calendar puts you with follow, else default_place)",
+    )
     sk.add_argument("--tz", help="the timezone the dates and times are in (default: this computer's)")
     sk.add_argument("--no-twilight", action="store_true", help="leave out dawn and dusk")
     sk.add_argument(

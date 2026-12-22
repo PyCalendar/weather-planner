@@ -486,6 +486,142 @@ def test_alerts_fetch_the_kp_forecast_only_for_aurora(
     assert fetched == [1]
 
 
+FOLLOW_CONFIG = """
+default_place: home
+watch: [boat]
+places:
+  home: {position: [60.39, 5.32]}
+  boat: {position: [60.0, 5.0], alerts: [rain]}
+  away: {position: [59.9, 10.9]}
+alerts:
+  calm:
+    gust: 0
+    task: enjoy it
+  rain:
+    rain: 0
+    probability: 0.01
+    event: false
+    task: close hatches
+follow: {alerts: [calm]}
+"""
+
+
+def _calendar_with(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from contextlib import contextmanager
+
+    from calendaring import Backend, Component, Workspace
+
+    from weather_planner.calendar import Calendars
+
+    backend = Backend.open(str(tmp_path))
+    Workspace([backend])
+    collection = backend.create_collection("w", components={Component.EVENT, Component.TASK})
+
+    @contextmanager
+    def fake_open(section: str | None = None) -> Any:
+        yield Calendars(events=collection, tasks=collection, searched=[collection])
+
+    monkeypatch.setattr(cli, "open_calendars", fake_open)
+    return collection
+
+
+def test_alerts_follow_the_itinerary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)  # now: 2026-11-12 06:00 UTC
+    collection = _calendar_with(tmp_path, monkeypatch)
+    trip = collection.add_event(
+        uid="trip",
+        summary="train to away",
+        start=datetime(2026, 11, 12, 10, tzinfo=timezone.utc),
+        end=datetime(2026, 11, 12, 12, tzinfo=timezone.utc),
+    )
+    trip.component.add("GEO", (59.91, 10.75))  # 9 km from "away"
+    trip.save()
+    f = tmp_path / "c.yaml"
+    f.write_text(FOLLOW_CONFIG)
+    assert cli.main(["--config", str(f), "alerts", "--json"]) == 0
+    out = {p["place"]: p["alerts"] for p in json.loads(capsys.readouterr().out)["places"]}
+    assert set(out) == {"boat", "home", "away"}
+    assert {a["name"] for a in out["boat"]} == {"rain"}  # the boat keeps its own, all the time
+    [home] = out["home"]
+    assert home["end"] == "2026-11-12T12:00:00+00:00"  # until the arrival away
+    [away] = out["away"]
+    assert away["start"] == "2026-11-12T12:00:00+00:00"
+    assert cli.main(["--config", str(f), "alerts", "--write"]) == 0
+    tasks = [t.component for t in collection.tasks()]
+    assert sorted(str(t["LOCATION"]) for t in tasks if str(t["SUMMARY"]) == "enjoy it") == ["away", "home"]
+
+
+def test_sky_follows_the_itinerary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    collection = _calendar_with(tmp_path, monkeypatch)
+    trip = collection.add_event(
+        uid="trip",
+        summary="flight",
+        start=datetime(2026, 12, 22, 12, tzinfo=timezone.utc),
+        end=datetime(2026, 12, 22, 14, tzinfo=timezone.utc),
+    )
+    trip.component.add("GEO", (59.91, 10.75))
+    trip.save()
+    f = tmp_path / "c.yaml"
+    f.write_text(FOLLOW_CONFIG)
+    args = ["--config", str(f), "sky", "2026-12-22", "2026-12-23", "--tz", "Europe/Oslo", "--write"]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "sunrise home" in out  # the morning at home
+    assert "sunset away" in out  # the afternoon away
+    assert "sunset home" not in out.split("2026-12-23")[0]
+    assert "sunrise away" in out  # the next morning
+    assert cli.main(args) == 0
+    assert "created" not in capsys.readouterr().out
+
+
+def test_a_place_on_the_itinerary_may_list_its_own_alerts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)
+    _calendar_with(tmp_path, monkeypatch)
+    f = tmp_path / "c.yaml"
+    f.write_text(
+        FOLLOW_CONFIG.replace("home: {position: [60.39, 5.32]}", "home: {position: [60.39, 5.32], alerts: [rain]}")
+    )
+    assert cli.main(["--config", str(f), "alerts", "--json"]) == 0
+    out = {p["place"]: p["alerts"] for p in json.loads(capsys.readouterr().out)["places"]}
+    assert {a["name"] for a in out["home"]} == {"rain"}  # not follow's calm
+
+
+def test_the_itinerary_does_not_snap_to_watched_places(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    collection = _calendar_with(tmp_path, monkeypatch)
+    trip = collection.add_event(
+        uid="trip",
+        summary="to the boat",
+        start=datetime(2026, 12, 22, 12, tzinfo=timezone.utc),
+        end=datetime(2026, 12, 22, 14, tzinfo=timezone.utc),
+    )
+    trip.component.add("GEO", (60.0, 5.0))  # the boat's position exactly; "aboard" is a bit off
+    trip.save()
+    f = tmp_path / "c.yaml"
+    f.write_text(FOLLOW_CONFIG.replace("  away: {position: [59.9, 10.9]}", "  aboard: {position: [60.001, 5.0]}"))
+    assert cli.main(["--config", str(f), "sky", "2026-12-23", "--tz", "Europe/Oslo"]) == 0
+    out = capsys.readouterr().out
+    assert "aboard" in out
+    assert "boat" not in out
+
+
 def test_the_default_timezone_keeps_summer_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "Europe/Oslo")
     zone = cli._zone(None)
@@ -493,3 +629,62 @@ def test_the_default_timezone_keeps_summer_time(monkeypatch: pytest.MonkeyPatch)
     assert datetime(2027, 1, 1, 12, tzinfo=zone).utcoffset() == timedelta(hours=1)
     monkeypatch.setenv("TZ", ":Europe/Sofia")
     assert datetime(2027, 7, 1, 12, tzinfo=cli._zone(None)).utcoffset() == timedelta(hours=3)
+
+
+def test_alerts_with_follow_and_a_ragged_now_settle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)
+    _calendar_with(tmp_path, monkeypatch)
+    f = tmp_path / "c.yaml"
+    f.write_text(FOLLOW_CONFIG)
+    now = datetime(2026, 11, 12, 6, 37, 12, 345678, tzinfo=timezone.utc)
+    monkeypatch.setattr(cli, "_now", lambda: now)
+    assert cli.main(["--config", str(f), "alerts", "--write"]) == 0
+    assert "created" in capsys.readouterr().out
+    # within the hour: an alert reaching the horizon still grows as the hour (and horizon) moves on
+    monkeypatch.setattr(cli, "_now", lambda: now + timedelta(minutes=10, microseconds=11))
+    assert cli.main(["--config", str(f), "alerts", "--write"]) == 0
+    out = capsys.readouterr().out
+    assert "updated" not in out
+    assert "created" not in out
+
+
+def test_alerts_with_follow_and_nowhere_to_be_is_quiet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _calendar_with(tmp_path, monkeypatch)
+    f = tmp_path / "c.yaml"
+    f.write_text("places:\n  home: {position: [60.39, 5.32]}\nalerts:\n  calm: {gust: 0}\nfollow: {alerts: [calm]}\n")
+    assert cli.main(["--config", str(f), "alerts"]) == 0
+    assert "itinerary" in capsys.readouterr().err
+
+
+def test_sky_follow_removes_events_from_where_the_user_no_longer_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    collection = _calendar_with(tmp_path, monkeypatch)
+    trip = collection.add_event(
+        uid="trip",
+        summary="flight",
+        start=datetime(2026, 12, 22, 12, tzinfo=timezone.utc),
+        end=datetime(2026, 12, 22, 14, tzinfo=timezone.utc),
+    )
+    trip.component.add("GEO", (59.91, 10.75))
+    trip.save()
+    f = tmp_path / "c.yaml"
+    f.write_text(FOLLOW_CONFIG)
+    args = ["--config", str(f), "sky", "2026-12-22", "2026-12-23", "--tz", "Europe/Oslo", "--write"]
+    assert cli.main(args) == 0
+    capsys.readouterr()
+    trip.delete()  # the trip is off: home all the time
+    assert cli.main(args) == 0
+    capsys.readouterr()
+    summaries = [str(e.component["SUMMARY"]) for e in collection.events()]
+    assert not any(" away " in s for s in summaries)
+    assert any("sunset home" in s for s in summaries)
