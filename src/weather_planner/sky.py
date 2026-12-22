@@ -24,13 +24,15 @@ Needs ephem (``pip install ephem``).
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
 
+from .places import TWILIGHTS as TWILIGHT_NAMES
 from .places import compass_name
 
-TWILIGHTS = (("civil", "-6"), ("nautical", "-12"), ("astronomical", "-18"))
+TWILIGHTS = tuple(zip(TWILIGHT_NAMES, ("-6", "-12", "-18"), strict=True))  # the sun's centre at dawn and dusk
 KINDS = (
     "sunrise",
     "sunset",
@@ -89,8 +91,10 @@ def sun_altitude(position: tuple[float, float], t: datetime) -> float:
     return float(math.degrees(ephem.Sun(o).alt))
 
 
-def sky_events(position: tuple[float, float], start: datetime, end: datetime, twilight: bool = True) -> list[SkyEvent]:
-    """Every rise, set, full moon (and with *twilight*, dawn and dusk) in [start, end), by time."""
+def sky_events(
+    position: tuple[float, float], start: datetime, end: datetime, twilight: Collection[str] = TWILIGHT_NAMES
+) -> list[SkyEvent]:
+    """Every rise, set, full moon, and dawn and dusk of the *twilight* kinds, in [start, end), by time."""
     ephem = _ephem()
     o = _observer(ephem, position)
     e_start, e_end = _edate(ephem, start), _edate(ephem, end)
@@ -124,8 +128,8 @@ def sky_events(position: tuple[float, float], start: datetime, end: datetime, tw
 
     out = crossings(ephem.Sun, "-0:34", False, ("sunrise", "sunset"))
     out += crossings(ephem.Moon, "-0:34", False, ("moonrise", "moonset"))
-    if twilight:
-        for name, depth in TWILIGHTS:
+    for name, depth in TWILIGHTS:
+        if name in twilight:
             out += crossings(ephem.Sun, depth, True, (f"{name} dawn", f"{name} dusk"))
     t = ephem.next_full_moon(e_start)
     while t < e_end:

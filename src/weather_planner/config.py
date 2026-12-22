@@ -17,7 +17,7 @@ import icalendar
 import yaml
 
 from .itinerary import DEFAULT_MIN_STAY, DEFAULT_SNAP_KM
-from .places import Place, Sector, parse_place
+from .places import Place, Sector, parse_place, parse_twilight
 from .units import check_wind_unit, parse_amount, parse_duration, parse_speed
 
 MAX_HORIZON = timedelta(days=16)  # what Open-Meteo forecasts
@@ -57,7 +57,8 @@ MANAGED_PROPERTIES = {
     "DUE", "DURATION", "TRANSP", "STATUS", "COMPLETED", "PERCENT-COMPLETE", "RRULE", "RDATE", "EXDATE",
     "RECURRENCE-ID",
 }  # fmt: skip
-_TOP_LEVEL = {"config_section", "default_place", "watch", "places", "units", "horizon", "alerts", "follow"}
+_TOP_LEVEL = {"config_section", "default_place", "watch", "places", "units", "horizon", "alerts", "follow", "twilight"}
+DEFAULT_TWILIGHT = ["civil"]
 _FOLLOW_KEYS = {"alerts", "snap", "min_stay"}
 
 
@@ -247,6 +248,7 @@ class Config:
     watch: list[str] = field(default_factory=list)  # places checked when none is given
     place_alerts: dict[str, list[str]] = field(default_factory=dict)  # by place; a place without: all
     follow: Follow | None = None
+    twilight: list[str] = field(default_factory=lambda: list(DEFAULT_TWILIGHT))  # in the sky, unless a place says
 
     def watched(self) -> list[str]:
         """The places to check when none is given: ``watch``, else the default place (unless following the calendar)."""
@@ -330,6 +332,7 @@ def load_config(path: str | Path | None = None) -> Config:
         watch=watch,
         place_alerts=place_alerts,
         follow=parse_follow(raw["follow"], alerts) if raw.get("follow") is not None else None,
+        twilight=parse_twilight(raw["twilight"]) if "twilight" in raw else list(DEFAULT_TWILIGHT),
     )
 
 

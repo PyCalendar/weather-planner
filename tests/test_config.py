@@ -313,3 +313,25 @@ def test_bad_follow_rejected(tmp_path: Path, text: str, message: str) -> None:
     f.write_text(f"alerts:\n  rain: {{rain: 1}}\n{text}\n")
     with pytest.raises(ValueError, match=message):
         load_config(f)
+
+
+def test_twilight(tmp_path: Path) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text("places:\n  a: {position: [1, 2]}\n  b: {position: [1, 2], twilight: [civil, nautical]}\n")
+    cfg = load_config(f)
+    assert cfg.twilight == ["civil"]  # the default
+    assert cfg.places["a"].twilight is None
+    assert cfg.places["b"].twilight == ["civil", "nautical"]
+    f.write_text("twilight: []\n")
+    assert load_config(f).twilight == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["twilight: [civilian]", "twilight: civil", "places:\n  a: {position: [1, 2], twilight: [dusk]}"],
+)
+def test_bad_twilight_rejected(tmp_path: Path, text: str) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(text + "\n")
+    with pytest.raises(ValueError, match="twilight"):
+        load_config(f)

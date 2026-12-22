@@ -75,6 +75,7 @@ class Place:
     comfortable_with: str | None = None
     holding: str | None = None
     depth: float | None = None
+    twilight: list[str] | None = None  # the twilights in its sky; None: the configuration's
 
     def shelter_at(self, direction: float) -> float:
         """Shelter (0 = open, 1 = fully sheltered) for wind *from* direction.
@@ -108,7 +109,17 @@ def _point(value: Any, what: str) -> tuple[float, float]:
     return (lat, lon)
 
 
-PLACE_KEYS = {"position", "forecast_point", "shelter", "swell_exposure", "comfortable_with", "holding", "depth"}
+PLACE_KEYS = {
+    "position",
+    "forecast_point",
+    "shelter",
+    "swell_exposure",
+    "comfortable_with",
+    "holding",
+    "depth",
+    "twilight",
+}
+TWILIGHTS = ("civil", "nautical", "astronomical")  # the sky module knows their depths
 
 
 def parse_place(name: str, data: dict[str, Any]) -> Place:
@@ -138,4 +149,15 @@ def parse_place(name: str, data: dict[str, Any]) -> Place:
         comfortable_with=data.get("comfortable_with"),
         holding=data.get("holding"),
         depth=float(depth) if depth is not None else None,
+        twilight=parse_twilight(data["twilight"], f"place {name}: twilight") if "twilight" in data else None,
     )
+
+
+def parse_twilight(value: Any, what: str = "twilight") -> list[str]:
+    """A list of twilight kinds: civil, nautical, astronomical."""
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{what} must be a list of {', '.join(TWILIGHTS)}")
+    unknown = [v for v in value if v not in TWILIGHTS]
+    if unknown:
+        raise ValueError(f"{what}: unknown {', '.join(map(repr, unknown))}; use {', '.join(TWILIGHTS)}")
+    return value

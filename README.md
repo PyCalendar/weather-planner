@@ -40,8 +40,8 @@ Some example use-cases:
 
 ## Implemented feature: The sky
 
-`weather-planner sky` puts sunrise, sunset, the three twilights (civil,
-nautical and astronomical dawn and dusk), moonrise, moonset and the full
+`weather-planner sky` puts sunrise, sunset, twilight (civil, and if
+asked for nautical and astronomical, dawn and dusk), moonrise, moonset and the full
 moon in the calendar, as moments at the place, with the compass bearing
 and, for the moon, how much of it is lit:
 
@@ -99,9 +99,16 @@ weather-planner alerts --json
 weather-planner alerts --write                # and put them in the calendar
 weather-planner sky 2026-12-22 2027-01-01     # the sky where you are (see follow), in local time
 weather-planner sky 2026-12-22 --place home --no-twilight
+weather-planner sky 2026-12-22 --twilight civil,nautical,astronomical
 weather-planner sky 2026-12-22 2027-01-01 --write   # and put it in the calendar
 weather-planner sky 2026-12-22 2027-01-01 --place home --clear   # gone from home
 ```
+
+Of the twilights, only civil dawn and dusk are given unless the
+configuration says otherwise: `twilight: [civil, nautical]` at the top
+level, or in a place (an anchorage, where nautical twilight matters);
+`--twilight nautical,astronomical` or `--no-twilight` on the command line
+overrides both.
 
 `sky` takes the dates in this computer's timezone, or `--tz`. With
 `--write`, the place's sky events on those dates are replaced by the

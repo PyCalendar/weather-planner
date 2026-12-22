@@ -448,7 +448,7 @@ def test_sky_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pyte
     assert cli.main(args) == 0
     assert "created event: civil dawn tromso" in capsys.readouterr().out
     count = len(collection.events())
-    assert count > 10
+    assert count == 4  # the polar night: civil dawn and dusk, two days
     assert cli.main(args) == 0
     assert "created" not in capsys.readouterr().out
     assert len(collection.events()) == count
@@ -622,6 +622,28 @@ def test_the_itinerary_does_not_snap_to_watched_places(
     assert "boat" not in out
 
 
+def test_sky_twilight_from_config_place_and_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(
+        SKY_CONFIG.replace(
+            "oslo: {position: [59.9614, 10.8806]}", "oslo: {position: [59.9614, 10.8806], twilight: [civil, nautical]}"
+        )
+    )
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--tz", "Europe/Oslo"]) == 0
+    out = capsys.readouterr().out
+    assert "civil dawn tromso" in out
+    assert "nautical" not in out  # the default is civil only
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--place", "oslo"]) == 0
+    out = capsys.readouterr().out
+    assert "nautical dawn oslo" in out
+    assert "astronomical" not in out
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--twilight", "astronomical"]) == 0
+    out = capsys.readouterr().out
+    assert "astronomical dawn tromso" in out
+    assert "civil" not in out
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--twilight", "dusky"]) == 2
+
+
 def test_the_default_timezone_keeps_summer_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "Europe/Oslo")
     zone = cli._zone(None)
@@ -629,6 +651,21 @@ def test_the_default_timezone_keeps_summer_time(monkeypatch: pytest.MonkeyPatch)
     assert datetime(2027, 1, 1, 12, tzinfo=zone).utcoffset() == timedelta(hours=1)
     monkeypatch.setenv("TZ", ":Europe/Sofia")
     assert datetime(2027, 7, 1, 12, tzinfo=cli._zone(None)).utcoffset() == timedelta(hours=3)
+
+
+def test_an_empty_twilight_list_means_none(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(
+        "twilight: [civil]\n"
+        + SKY_CONFIG.replace(
+            "tromso: {position: [69.6492, 18.9553]}", "tromso: {position: [69.6492, 18.9553], twilight: []}"
+        )
+    )
+    assert cli.main(["--config", str(f), "sky", "2026-12-22"]) == 0
+    assert "dawn" not in capsys.readouterr().out
+    f.write_text(SKY_CONFIG)
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--twilight", ""]) == 0
+    assert "dawn" not in capsys.readouterr().out
 
 
 def test_alerts_with_follow_and_a_ragged_now_settle(

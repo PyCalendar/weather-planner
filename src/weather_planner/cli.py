@@ -19,7 +19,7 @@ from .calendar import Report, find_moves, open_calendars, prune_sky, sync, sync_
 from .config import AlertRule, Config, load_config
 from .itinerary import LOOKBACK, Stay, clip, timeline
 from .openmeteo import DEFAULT_MODELS, UNITS, Client, Ensemble, Forecast, Marine, value_at, window_indices
-from .places import Place, compass_name
+from .places import Place, compass_name, parse_twilight
 from .probability import probability_exceeds
 from .sky import local_span, sky_events, summary
 from .swpc import KpForecast, fetch_kp
@@ -372,6 +372,16 @@ def _zone(name: str | None) -> tzinfo:
         raise ValueError(f"unknown timezone {name!r}") from None
 
 
+def _twilight(args: argparse.Namespace, place: Place, config: Config) -> list[str]:
+    """The twilights to give: none with --no-twilight, else --twilight, the place's, the configuration's (an empty list counts)."""
+    if args.no_twilight:
+        return []
+    for choice in (args.twilight, place.twilight):
+        if choice is not None:
+            return list(choice)
+    return config.twilight
+
+
 def cmd_sky(args: argparse.Namespace) -> int:
     last = args.to or args.frm
     try:
@@ -386,6 +396,8 @@ def cmd_sky(args: argparse.Namespace) -> int:
         else:
             config, place = _config_and_place(args)
         tz = _zone(args.tz)
+        if args.twilight is not None:
+            args.twilight = parse_twilight(args.twilight.split(",") if args.twilight else [], "--twilight")
     except (KeyError, ValueError) as e:
         print(e.args[0] if e.args else e, file=sys.stderr)
         return 2
@@ -400,7 +412,8 @@ def cmd_sky(args: argparse.Namespace) -> int:
         stays = [(place, start, end)]
     plan = []
     for where, s0, s1 in stays:
-        events = [] if args.clear else sky_events(where.position, s0, s1, twilight=not args.no_twilight)
+        twilight = _twilight(args, where, config)
+        events = [] if args.clear else sky_events(where.position, s0, s1, twilight=twilight)
         plan.append((where, events, s0, s1))
         for ev in events:
             print(f"{ev.time.astimezone(tz):%Y-%m-%d %H:%M}\t{summary(ev, where.name)}")
@@ -468,6 +481,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="a configured place, or LAT,LON (default: where the calendar puts you with follow, else default_place)",
     )
     sk.add_argument("--tz", help="the timezone the dates and times are in (default: this computer's)")
+    sk.add_argument(
+        "--twilight",
+        help="the dawns and dusks to give, comma-separated: civil, nautical, astronomical"
+        " (default: the place's twilight, else the configuration's, else civil)",
+    )
     sk.add_argument("--no-twilight", action="store_true", help="leave out dawn and dusk")
     sk.add_argument(
         "--write",

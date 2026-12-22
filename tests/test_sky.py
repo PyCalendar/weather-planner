@@ -57,7 +57,10 @@ def test_oslo_sun_and_moon_on_a_winter_day() -> None:
 
 def test_no_twilight_when_not_asked_for() -> None:
     start, end = local_span(date(2026, 12, 22), date(2026, 12, 22), OSLO_TZ)
-    assert not [e for e in sky_events(OSLO.position, start, end, twilight=False) if "dawn" in e.kind]
+    assert not [e for e in sky_events(OSLO.position, start, end, twilight=()) if "dawn" in e.kind]
+    civil = {e.kind for e in sky_events(TROMSO.position, start, end, twilight=("civil",))}
+    assert {"civil dawn", "civil dusk"} <= civil
+    assert not any(k.startswith(("nautical", "astronomical")) for k in civil)
 
 
 def test_full_moon() -> None:
