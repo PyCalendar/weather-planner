@@ -393,3 +393,103 @@ def test_a_single_failing_place_exits_1(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "down" in captured.err
+
+
+SKY_CONFIG = """
+default_place: tromso
+places:
+  tromso: {position: [69.6492, 18.9553]}
+  oslo: {position: [59.9614, 10.8806]}
+"""
+
+
+def test_sky_lists_in_local_time(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(SKY_CONFIG)
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--tz", "Europe/Oslo"]) == 0
+    out = capsys.readouterr().out
+    assert "civil dawn tromso" in out
+    assert "sunrise" not in out  # polar night
+    assert out.startswith("2026-12-22 ")
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--place", "oslo", "--no-twilight"]) == 0
+    out = capsys.readouterr().out
+    assert "sunrise oslo" in out
+    assert "dawn" not in out
+
+
+def test_sky_rejects_bad_dates_and_places(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text(SKY_CONFIG)
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "2026-12-21"]) == 2
+    assert "before" in capsys.readouterr().err
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--place", "nowhere"]) == 2
+    assert cli.main(["--config", str(f), "sky", "2026-12-22", "--tz", "Mars/Olympus"]) == 2
+
+
+def test_sky_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from contextlib import contextmanager
+
+    from calendaring import Backend, Component, Workspace
+
+    from weather_planner.calendar import Calendars
+
+    backend = Backend.open(str(tmp_path))
+    Workspace([backend])
+    collection = backend.create_collection("w", components={Component.EVENT, Component.TASK})
+
+    @contextmanager
+    def fake_open(section: str | None = None) -> Any:
+        yield Calendars(events=collection, tasks=collection, searched=[collection])
+
+    monkeypatch.setattr(cli, "open_calendars", fake_open)
+    f = tmp_path / "c.yaml"
+    f.write_text(SKY_CONFIG)
+    args = ["--config", str(f), "sky", "2026-12-22", "2026-12-23", "--tz", "Europe/Oslo", "--write"]
+    assert cli.main(args) == 0
+    assert "created event: civil dawn tromso" in capsys.readouterr().out
+    count = len(collection.events())
+    assert count > 10
+    assert cli.main(args) == 0
+    assert "created" not in capsys.readouterr().out
+    assert len(collection.events()) == count
+    assert cli.main([*args[:-1], "--clear"]) == 0
+    assert "deleted event: civil dawn tromso" in capsys.readouterr().out
+    assert collection.events() == []
+
+
+def test_alerts_fetch_the_kp_forecast_only_for_aurora(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    forecast_json: dict[str, Any],
+    ensemble_json: dict[str, Any],
+    marine_json: dict[str, Any],
+) -> None:
+    from weather_planner.swpc import KpForecast
+
+    _fake(monkeypatch, forecast_json, ensemble_json, marine_json)
+    fetched: list[int] = []
+
+    def fake_kp() -> KpForecast:
+        fetched.append(1)
+        start = datetime(2026, 11, 12, tzinfo=timezone.utc)
+        return KpForecast([(start + timedelta(hours=3 * k), 5.0) for k in range(24)])
+
+    monkeypatch.setattr(cli, "fetch_kp", fake_kp)
+    f = tmp_path / "c.yaml"
+    f.write_text("places:\n  home: {position: [60.39, 5.32]}\nalerts:\n  aurora: {aurora: 3}\n")
+    assert cli.main(["--config", str(f), "alerts", "home", "--json"]) == 0
+    assert fetched == [1]
+    assert json.loads(capsys.readouterr().out)["alerts"][0]["summary"] == "aurora at Kp 5.0"
+    f.write_text("places:\n  home: {position: [60.39, 5.32]}\nalerts:\n  calm: {gust: 0}\n")
+    assert cli.main(["--config", str(f), "alerts", "home", "--json"]) == 0
+    assert fetched == [1]
+
+
+def test_the_default_timezone_keeps_summer_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TZ", "Europe/Oslo")
+    zone = cli._zone(None)
+    assert datetime(2027, 7, 1, 12, tzinfo=zone).utcoffset() == timedelta(hours=2)
+    assert datetime(2027, 1, 1, 12, tzinfo=zone).utcoffset() == timedelta(hours=1)
+    monkeypatch.setenv("TZ", ":Europe/Sofia")
+    assert datetime(2027, 7, 1, 12, tzinfo=cli._zone(None)).utcoffset() == timedelta(hours=3)

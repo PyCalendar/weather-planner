@@ -28,6 +28,7 @@ dependencies = [
   "PyYAML>=6.0",
   "calendaring",
   "calendaring-config",
+  "ephem>=4.1",
 ]
 
 [project.optional-dependencies]
@@ -73,6 +74,10 @@ known-first-party = ["weather_planner"]
 strict = true
 python_version = "3.10"
 files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["ephem"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -9,6 +9,7 @@ from weather_planner.alerts import evaluate, nth_worst, wave_data_warning
 from weather_planner.config import AlertRule, parse_alert
 from weather_planner.openmeteo import Ensemble, Forecast, Marine
 from weather_planner.places import parse_place
+from weather_planner.swpc import KpForecast, parse_kp
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 OPEN = parse_place("open", {"position": [0, 0]})
@@ -312,3 +313,59 @@ def test_mean_reports_no_direction() -> None:
     [alert] = evaluate(rule(wind=19, mean=True), OPEN, fc, None, T0)
     assert alert.direction is None
     assert "from" not in alert.describe()
+
+
+def test_snow_sums_the_snowfall_in_the_window() -> None:
+    snow = [0.0, 0.5, 1.0, 0.0] + [0.0] * 20  # cm, stamped at the end of the hour
+    fc = forecast(a={"snowfall": snow}, b={"snowfall": 0.0})
+    [alert] = evaluate(rule(snow="1 cm"), OPEN, fc, None, T0)
+    assert (alert.start, alert.end) == (T0, T0 + timedelta(hours=3))
+    assert alert.values["snow"] == pytest.approx(1.5)
+    assert alert.describe() == "test: 1.5 cm of snow per 3h"
+    assert not evaluate(rule(snow="1 cm", worst=2), OPEN, fc, None, T0)
+
+
+def test_clear_sky_from_the_cloud_cover() -> None:
+    clouds = [100.0] * 3 + [10.0] * 3 + [100.0] * 18
+    fc = forecast(a={"cloud_cover": clouds}, b={"cloud_cover": clouds})
+    [alert] = evaluate(rule(cloud_cover_below=20, mean=True), OPEN, fc, None, T0)
+    assert (alert.start, alert.end) == (T0 + timedelta(hours=3), T0 + timedelta(hours=6))
+    assert alert.describe() == "test: cloud cover 10%"
+    # one model's cloud is enough to spoil it with worst: 2
+    cloudy = forecast(a={"cloud_cover": clouds}, b={"cloud_cover": 100.0})
+    assert not evaluate(rule(cloud_cover_below=20, worst=2), OPEN, cloudy, None, T0)
+
+
+H = timedelta(hours=1)
+TROMSO = parse_place("tromso", {"position": [69.6492, 18.9553]})
+
+
+def test_sun_below_holds_only_when_dark_all_through_the_window() -> None:
+    day = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    fc = Forecast(times=[day + timedelta(hours=h) for h in range(24)], grid_point=(0, 0), models={"a": {}})
+    alerts = evaluate(rule(sun_below=-12, horizon="24h"), TROMSO, fc, None, day)
+    # in Tromsø, nautical twilight lasts from about 06:45 to 14:40 UTC on the solstice
+    assert [(a.start - day, a.end - day) for a in alerts] == [(0 * H, 6 * H), (15 * H, 24 * H)]
+    assert alerts[0].describe() == "test: the sun below -12°"
+
+
+def test_aurora_from_the_kp_forecast() -> None:
+    kp = KpForecast([(T0 + timedelta(hours=h), v) for h, v in ((0, 1.0), (3, 2.67), (6, 4.33), (9, 1.0))])
+    fc = forecast(a={})
+    [alert] = evaluate(rule(aurora=2.5), OPEN, fc, None, T0, kp=kp)
+    assert (alert.start, alert.end) == (T0 + timedelta(hours=3), T0 + timedelta(hours=9))
+    assert alert.values["aurora"] == pytest.approx(4.33)
+    assert alert.describe() == "test: aurora at Kp 4.3"
+    with pytest.raises(ValueError, match="Kp"):
+        evaluate(rule(aurora=2.5), OPEN, fc, None, T0)
+
+
+def test_kp_forecast_from_swpc() -> None:
+    data = [
+        {"time_tag": "2026-01-01T00:00:00", "kp": 2.0, "observed": "observed", "noaa_scale": None},
+        {"time_tag": "2026-01-01T03:00:00", "kp": 3.33, "observed": "predicted", "noaa_scale": None},
+    ]
+    kp = parse_kp(data)
+    assert kp.max_in(T0, T0 + timedelta(hours=3)) == pytest.approx(2.0)
+    assert kp.max_in(T0 + timedelta(hours=2), T0 + timedelta(hours=4)) == pytest.approx(3.33)
+    assert kp.max_in(T0 + timedelta(hours=6), T0 + timedelta(hours=9)) is None

@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from calendaring.errors import CalendaringError
 
 from .alerts import Alert, evaluate, hourly, wave_data_warning
-from .calendar import Report, open_calendars, sync
+from .calendar import Report, open_calendars, sync, sync_sky
 from .config import AlertRule, Config, load_config
 from .openmeteo import DEFAULT_MODELS, UNITS, Client, Ensemble, Forecast, Marine, value_at, window_indices
 from .places import Place, compass_name
 from .probability import probability_exceeds
+from .sky import local_span, sky_events, summary
+from .swpc import KpForecast, fetch_kp
 from .units import to_unit
 
 RAIN_THRESHOLD_MM = 0.1
@@ -199,7 +203,9 @@ def print_alerts(alerts: list[Alert]) -> None:
             print(f"  task:  {a.task} (due {_time(a.task_due)})")
 
 
-def _place_alerts(client: Client, place: Place, rules: list[AlertRule], wind_unit: str, now: datetime) -> list[Alert]:
+def _place_alerts(
+    client: Client, place: Place, rules: list[AlertRule], wind_unit: str, now: datetime, kp: KpForecast | None = None
+) -> list[Alert]:
     """The alerts *rules* give at *place*; raises ValueError when the forecast fails."""
     if not rules:
         return []
@@ -213,7 +219,7 @@ def _place_alerts(client: Client, place: Place, rules: list[AlertRule], wind_uni
         warning = wave_data_warning(marine, now, max(r.horizon for r in rules if "waves" in r.conditions))
         if warning:
             print(f"warning: {place.name}: {warning}", file=sys.stderr)
-    return [a for r in rules for a in evaluate(r, place, fc, ens, now, wind_unit, marine)]
+    return [a for r in rules for a in evaluate(r, place, fc, ens, now, wind_unit, marine, kp)]
 
 
 def cmd_alerts(args: argparse.Namespace) -> int:
@@ -232,9 +238,15 @@ def cmd_alerts(args: argparse.Namespace) -> int:
     now = _now()
     found = []
     failed = False
+    kp = None
+    if any("aurora" in r.conditions for _, rules in places for r in rules):
+        try:
+            kp = fetch_kp()
+        except ValueError as e:  # the places with aurora alerts fail below, leaving their calendar items be
+            print(e, file=sys.stderr)
     for place, rules in places:  # one place's failure leaves the others' calendar items current
         try:
-            found.append((place, _place_alerts(client, place, rules, config.wind_unit, now)))
+            found.append((place, _place_alerts(client, place, rules, config.wind_unit, now, kp)))
         except ValueError as e:
             print(f"{place.name}: {e}" if len(places) > 1 else e, file=sys.stderr)
             failed = True
@@ -258,6 +270,56 @@ def cmd_alerts(args: argparse.Namespace) -> int:
             print(f"calendar: {e}", file=sys.stderr)
             return 1
     return 1 if failed else 0
+
+
+def _local_zone() -> tzinfo:
+    """This computer's timezone, with its summer time: from $TZ or /etc/localtime, else today's offset."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name:
+        path = os.path.realpath("/etc/localtime")
+        name = path.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in path else ""
+    try:
+        return ZoneInfo(name) if name else _fixed_zone()
+    except (ZoneInfoNotFoundError, ValueError):
+        return _fixed_zone()
+
+
+def _fixed_zone() -> tzinfo:
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _zone(name: str | None) -> tzinfo:
+    """The named timezone, or this computer's."""
+    if name is None:
+        return _local_zone()
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError(f"unknown timezone {name!r}") from None
+
+
+def cmd_sky(args: argparse.Namespace) -> int:
+    last = args.to or args.frm
+    try:
+        if last < args.frm:
+            raise ValueError("the last date is before the first")
+        config, place = _config_and_place(args)
+        tz = _zone(args.tz)
+    except (KeyError, ValueError) as e:
+        print(e.args[0] if e.args else e, file=sys.stderr)
+        return 2
+    start, end = local_span(args.frm, last, tz)
+    events = [] if args.clear else sky_events(place.position, start, end, twilight=not args.no_twilight)
+    for ev in events:
+        print(f"{ev.time.astimezone(tz):%Y-%m-%d %H:%M}\t{summary(ev, place.name)}")
+    if args.write or args.clear:
+        try:
+            with open_calendars(config.config_section) as calendars:
+                print_report(sync_sky(calendars, place, events, start, end), sys.stdout)
+        except (CalendaringError, ValueError) as e:
+            print(f"calendar: {e}", file=sys.stderr)
+            return 1
+    return 0
 
 
 def print_report(report: Report, file: Any) -> None:
@@ -299,6 +361,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--write", action="store_true", help="create, update and delete the calendar's events and tasks to match"
     )
     al.set_defaults(func=cmd_alerts)
+    sk = sub.add_parser(
+        "sky",
+        help="show sunrise, sunset, twilight, moonrise, moonset and full moon, and with --write put them in the calendar",
+    )
+    sk.add_argument("frm", metavar="FROM", type=date.fromisoformat, help="the first date, YYYY-MM-DD")
+    sk.add_argument("to", metavar="TO", nargs="?", type=date.fromisoformat, help="the last date (default: FROM)")
+    sk.add_argument("--place", help="a configured place, or LAT,LON (default: default_place)")
+    sk.add_argument("--tz", help="the timezone the dates and times are in (default: this computer's)")
+    sk.add_argument("--no-twilight", action="store_true", help="leave out dawn and dusk")
+    sk.add_argument(
+        "--write",
+        action="store_true",
+        help="put them in the calendar, replacing the place's earlier sky events on these dates",
+    )
+    sk.add_argument(
+        "--clear", action="store_true", help="delete the place's sky events on these dates from the calendar"
+    )
+    sk.set_defaults(func=cmd_sky)
     args = parser.parse_args(argv)
     result: int = args.func(args)
     return result

@@ -23,7 +23,7 @@ MAX_HORIZON = timedelta(days=16)  # what Open-Meteo forecasts
 DEFAULT_HORIZON = timedelta(hours=48)
 DEFAULT_WINDOW = timedelta(hours=3)
 
-# Condition key -> parser of its threshold (to m/s, mm, °C, J/kg)
+# Condition key -> parser of its threshold (to m/s, mm, cm, °C, J/kg, %, degrees, Kp)
 CONDITIONS: dict[str, Callable[[Any], float]] = {
     "wind": parse_speed,
     "gust": parse_speed,
@@ -34,10 +34,16 @@ CONDITIONS: dict[str, Callable[[Any], float]] = {
     "cape": lambda v: parse_amount(v, "J/kg"),
     "waves": lambda v: parse_amount(v, "m"),
     "sunshine": lambda v: _sunshine_hours(v),
+    "snow": lambda v: parse_amount(v, "cm"),
+    "cloud_cover_below": lambda v: _within(parse_amount(v, "%"), 0, 100, "cloud_cover_below", "%"),
+    "sun_below": lambda v: _within(parse_amount(v, "°"), -90, 90, "sun_below", "°"),
+    "aurora": lambda v: _within(parse_amount(v, "Kp"), 0, 9, "aurora", " (Kp)"),
 }
 _SETTINGS = {"probability", "worst", "window", "horizon", "lead", "event", "task", "direction", "mean"}
 # Conditions taken hour by hour from the forecast models, which `mean` may average over the window
-HOURLY = ("wind", "gust", "effective_gust", "temperature_below", "temperature_above", "cape")
+HOURLY = ("wind", "gust", "effective_gust", "temperature_below", "temperature_above", "cape", "cloud_cover_below")
+# Conditions `mean` may go with, though it does not average them
+UNAVERAGED = ("aurora", "sun_below")
 WIND_CONDITIONS = ("effective_gust", "gust", "wind")
 # Conditions a direction applies to; an alert reports the direction of the first one it has
 DIRECTIONAL = (*WIND_CONDITIONS, "waves")
@@ -51,6 +57,12 @@ MANAGED_PROPERTIES = {
     "RECURRENCE-ID",
 }  # fmt: skip
 _TOP_LEVEL = {"config_section", "default_place", "watch", "places", "units", "horizon", "alerts"}
+
+
+def _within(value: float, low: float, high: float, what: str, unit: str) -> float:
+    if not low <= value <= high:
+        raise ValueError(f"{what} must be between {low:g} and {high:g}{unit}")
+    return value
 
 
 def _sunshine_hours(value: Any) -> float:
@@ -106,8 +118,9 @@ def parse_alert(name: str, data: Any, horizon: timedelta = DEFAULT_HORIZON) -> A
         raise ValueError(f"alert {name}: {e}") from None
     if not conditions:
         raise ValueError(f"alert {name}: no condition given; use one or more of {', '.join(CONDITIONS)}")
-    if conditions.get("rain", 0) < 0:
-        raise ValueError(f"alert {name}: rain must not be negative")
+    for amount in ("rain", "snow"):
+        if conditions.get(amount, 0) < 0:
+            raise ValueError(f"alert {name}: {amount} must not be negative")
     rule = AlertRule(name, conditions, horizon=horizon)
     if "probability" in data:
         if "rain" not in conditions:
@@ -129,7 +142,8 @@ def parse_alert(name: str, data: Any, horizon: timedelta = DEFAULT_HORIZON) -> A
         if not isinstance(data["mean"], bool):
             raise ValueError(f"alert {name}: mean must be true or false")
         rule.mean = data["mean"]
-        if rule.mean and not set(conditions) <= set(HOURLY):
+        # the aurora and the sun's altitude are not per model, and a mean leaves them be
+        if rule.mean and not (set(conditions) & set(HOURLY) and set(conditions) <= {*HOURLY, *UNAVERAGED}):
             raise ValueError(f"alert {name}: mean only applies to {', '.join(HOURLY)}")
     if "worst" in data:
         worst = data["worst"]

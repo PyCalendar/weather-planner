@@ -3,7 +3,8 @@
 Models disagree, so each condition looks at the ``worst``-th worst model
 (1 = the worst one, 2 = ignore the single most pessimistic model, ...).
 Rain comes from the ensemble instead, as a probability, and waves from the
-marine forecast, which has a single model.
+marine forecast, which has a single model.  The aurora comes from NOAA's Kp
+forecast, and the sun's altitude is computed.
 
 Nothing here touches a calendar; an :class:`Alert` says what the calendar
 should get.
@@ -20,6 +21,8 @@ from .config import DIRECTIONAL, WIND_CONDITIONS, AlertRule
 from .openmeteo import Ensemble, Forecast, Marine, value_at, window_indices
 from .places import Place, Sector, compass_name
 from .probability import probability_exceeds
+from .sky import sun_altitude
+from .swpc import KpForecast
 from .units import format_speed
 
 # Condition -> (forecast variable, whether higher is worse)
@@ -31,7 +34,13 @@ SERIES = {
     "temperature_above": ("temperature_2m", True),
     "cape": ("cape", True),
     "sunshine": ("sunshine_duration", True),
+    "snow": ("snowfall", True),
+    "cloud_cover_below": ("cloud_cover", False),
 }
+# Summed over the window, the n-th worst model hour by hour
+SUMMED = ("sunshine", "snow")
+# How often the sun's altitude is looked at within a window
+SUN_STEP = timedelta(minutes=10)
 DIRECTION = "wind_direction_10m"
 
 
@@ -135,6 +144,15 @@ class Alert:
             elif condition == "sunshine":
                 hours = self.rule.window // timedelta(hours=1)
                 text = f"{value:.1f} h of sunshine per {hours}h"
+            elif condition == "snow":
+                hours = self.rule.window // timedelta(hours=1)
+                text = f"{value:.1f} cm of snow per {hours}h"
+            elif condition == "cloud_cover_below":
+                text = f"cloud cover {value:.0f}%"
+            elif condition == "sun_below":
+                text = f"the sun below {self.rule.conditions['sun_below']:g}°"
+            elif condition == "aurora":
+                text = f"aurora at Kp {value:.1f}"
             else:
                 text = f"CAPE to {value:.0f} J/kg"
             parts.append(text)
@@ -195,8 +213,10 @@ def wave_data_warning(marine: Marine, now: datetime, horizon: timedelta) -> str 
 
 def _worse(condition: str, a: float, b: float) -> bool:
     """Whether *a* is worse than *b*."""
-    if condition in ("rain", "waves"):
+    if condition in ("rain", "waves", "aurora"):
         return a > b
+    if condition == "sun_below":
+        return a < b
     return a > b if SERIES[condition][1] else a < b
 
 
@@ -208,6 +228,7 @@ def _window(
     marine: Marine | None,
     t0: datetime,
     t1: datetime,
+    kp: KpForecast | None = None,
 ) -> tuple[dict[str, float], float | None] | None:
     """The worst values in [t0, t1) if all conditions hold there, and the direction of the wind (or waves)."""
     values: dict[str, float] = {}
@@ -229,6 +250,21 @@ def _window(
                 return None
             values[condition], directions[condition] = found
             continue
+        if condition == "aurora":
+            if kp is None:
+                raise ValueError(f"alert {rule.name}: aurora needs the Kp forecast")
+            level = kp.max_in(t0, t1)
+            if level is None or level < threshold:
+                return None
+            values[condition] = level
+            continue
+        if condition == "sun_below":
+            steps = (t1 - t0) // SUN_STEP
+            highest_sun = max(sun_altitude(place.position, t0 + k * SUN_STEP) for k in range(steps + 1))
+            if highest_sun > threshold:
+                return None
+            values[condition] = highest_sun
+            continue
         variable, highest = SERIES[condition]
         hours = [
             hourly(place, fc, condition, i, rule.worst, rule.direction)
@@ -237,12 +273,14 @@ def _window(
         present = [(v, d) for v, d in hours if v is not None]
         if not present:
             return None
-        totalled = rule.mean or condition == "sunshine"
+        totalled = rule.mean or condition in SUMMED
         if totalled and len(present) < rule.window // timedelta(hours=1):
             return None  # cut short by the horizon or the forecast's end: a sum or mean of part of it misleads
         value, direction = (max if highest else min)(present, key=lambda p: p[0])
         if condition == "sunshine":  # seconds per hour, summed to hours
             value = sum(v for v, _ in present) / 3600
+        elif condition == "snow":  # cm per hour
+            value = sum(v for v, _ in present)
         elif rule.mean:
             value = sum(v for v, _ in present) / len(present)
         if totalled:
@@ -263,6 +301,7 @@ def evaluate(
     now: datetime,
     wind_unit: str = "m/s",
     marine: Marine | None = None,
+    kp: KpForecast | None = None,
 ) -> list[Alert]:
     """The alerts *rule* gives within its horizon, from the window holding *now* on.
 
@@ -281,7 +320,7 @@ def evaluate(
         t1 = min(t0 + rule.window, end)
         if not window_indices(fc.times, t0, t1, "wind_speed_10m"):
             break  # past the end of the forecast
-        found = _window(rule, place, fc, ens, marine, t0, t1)
+        found = _window(rule, place, fc, ens, marine, t0, t1, kp)
         if found is not None:
             values, direction = found
             last = alerts[-1] if alerts else None

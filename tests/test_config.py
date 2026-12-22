@@ -141,6 +141,13 @@ def test_defaults_without_alerts(tmp_path: Path) -> None:
         ("{rain: 1, mean: true}", "mean"),
         ("{sunshine: 2h, mean: true}", "mean"),
         ("{sunshine: -1h}", "sunshine"),
+        ("{snow: 1 mm}", "cm"),
+        ("{snow: -1}", "snow"),
+        ("{cloud_cover_below: 120}", "cloud_cover_below"),
+        ("{sun_below: -100}", "sun_below"),
+        ("{aurora: 10}", "aurora"),
+        ("{aurora: 2, sun_below: -12, mean: true}", "mean"),
+        ("{snow: 1, mean: true}", "mean"),
     ],
 )
 def test_bad_alert_rejected(tmp_path: Path, alert: str, message: str) -> None:
@@ -268,3 +275,11 @@ def test_bad_place_alerts_rejected(tmp_path: Path, text: str, message: str) -> N
     f.write_text(text)
     with pytest.raises(ValueError, match=message):
         load_config(f)
+
+
+def test_mean_goes_with_aurora_and_darkness(tmp_path: Path) -> None:
+    f = tmp_path / "c.yaml"
+    f.write_text("alerts:\n  a: {aurora: 2, sun_below: -12, cloud_cover_below: 30, mean: true}\n")
+    rule = load_config(f).alerts["a"]
+    assert rule.mean is True
+    assert rule.conditions == {"aurora": 2, "sun_below": -12, "cloud_cover_below": 30}

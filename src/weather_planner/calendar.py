@@ -35,6 +35,7 @@ from icalendar_searcher import Searcher
 from .alerts import Alert
 from .config import OWN_PREFIX
 from .places import Place, distance_km
+from .sky import SkyEvent, summary
 
 # Marks every item we write, so that we only ever search for (and delete) our own.
 CATEGORY = "weather-planner"
@@ -44,6 +45,7 @@ KEY = OWN_PREFIX  # the alert's name
 START = f"{OWN_PREFIX}-START"  # the alert's span; also set on tasks, which have no DTSTART
 END = f"{OWN_PREFIX}-END"
 DUE = f"{OWN_PREFIX}-DUE"  # the deadline last written (tasks only)
+SKY = f"{OWN_PREFIX}-SKY"  # on sky events (sunrise, ...) instead of the above: the kind of event
 
 # An item whose GEO is further than this from the place's position is not at that place.
 PLACE_TOLERANCE_KM = 5.0
@@ -361,4 +363,71 @@ def sync(calendars: Calendars, place: Place, alerts: list[Alert], now: datetime)
         TODO,
         report,
     )
+    return report
+
+
+# --- The sky -------------------------------------------------------------------
+#
+# Sky events (see the sky module) are moments, and carry SKY instead of KEY, so
+# the alert sync above never sees them.  A rerun over the same dates replaces a
+# place's sky events there, quietly when nothing changed.
+
+
+def _own_sky(collections: list[Any], place: Place, start: datetime, end: datetime) -> list[SyncItem]:
+    """Our sky events for *place* starting in [start, end)."""
+    searcher = Searcher(event=True, start=start, end=end)
+    searcher.add_property_filter("categories", CATEGORY)
+    return [
+        item
+        for collection in collections
+        for item in collection.search(searcher)
+        if SKY in item.component
+        and _at_place(item.component, place)
+        and start <= item.component.decoded("DTSTART") < end
+    ]
+
+
+def sync_sky(calendars: Calendars, place: Place, events: list[SkyEvent], start: datetime, end: datetime) -> Report:
+    """Make *place*'s sky events in the calendar from *start* to *end* the given ones.
+
+    Those already there (same kind, same minute) are kept, with their
+    summary brought up to date; ours not among *events* are deleted; the
+    rest are created.  Other places' events, the weather alerts, and
+    events weather-planner did not write are left alone.
+    """
+    report = Report()
+    target = calendars.events
+    existing: dict[tuple[str, datetime], SyncItem] = {}
+    for item in _own_sky(_searched(calendars, target, Component.EVENT), place, start, end):
+        key = (str(item.component[SKY]), item.component.decoded("DTSTART"))
+        if key in existing:  # a duplicate (two runs at once?): one is enough
+            report.deleted.append(f"event: {item.component['SUMMARY']}")
+            item.delete()
+        else:
+            existing[key] = item
+    for ev in events:
+        text = summary(ev, place.name)
+        match = existing.pop((ev.kind, ev.time), None)
+        if match is not None:
+            if _put(match.component, "SUMMARY", text):
+                match.save()
+                report.updated.append(f"event: {text}")
+            continue
+        item = target.add_event(
+            uid=f"weather-planner-{place.name}-sky-{uuid.uuid4()}",
+            summary=text,
+            start=ev.time,
+            end=ev.time,
+            categories=[CATEGORY],
+        )
+        c = item.component
+        c.add(SKY, ev.kind)
+        c.add("LOCATION", place.name)
+        c.add("GEO", place.position)
+        c.add("TRANSP", "TRANSPARENT")
+        item.save()
+        report.created.append(f"event: {text}")
+    for item in existing.values():
+        report.deleted.append(f"event: {item.component['SUMMARY']}")
+        item.delete()
     return report

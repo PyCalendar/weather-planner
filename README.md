@@ -34,7 +34,30 @@ Some example use-cases:
 * Temperature: Ensuring water pipes (e.g. the garden outlet) are closed before the frost comes, reminding people to change the tires on the car/bike before the roads get icy, reminder to turn on cooling systems or heating systems.
 * Rain: Reminder to take in the air-dried laundry or protect other things that shouldn't get wet.  Reminder to locate the umbrella and/or rain clothes.
 * Wind: Tie up or stow away anything that can fly away before the wind picks up, and (personally most important), remind me to change anchorage before a cosy cove turns nasty due to change of wind/wave direction.
+* Snow: Shovel the deck, clear the solar panels, or go skiing.
+* Clear sky and aurora: Where the aurora is common, a dark, clear sky and a geomagnetic forecast of Kp 2-3 or more is a chance worth going out for.
 * CAPE: High CAPE means unpredictable and often violent weather.  For me, that means checking the anchor sits well, ensure things like engine, rigging ropes and dinghy are prepared in case I need to leave an anchorage in a hurry, and preparing for possible rainfall and strong wind gusts even if none of the forecast models predicts it.
+
+## Implemented feature: The sky
+
+`weather-planner sky` puts sunrise, sunset, the three twilights (civil,
+nautical and astronomical dawn and dusk), moonrise, moonset and the full
+moon in the calendar, as moments at the place, with the compass bearing
+and, for the moon, how much of it is lit:
+
+    sunrise oslo 140° SE
+    civil dawn tromso 150° SSE
+    moonrise oslo 28° NNE (96% lit)
+    full moon oslo (az 229° SW, alt 50°)
+
+Rising and setting follow the almanac convention: the upper limb on a
+horizon of -0°34' (standard refraction), with no allowance for height or
+the local horizon; twilight begins and ends with the sun's centre 6°, 12°
+or 18° below the horizon. Times are rounded to the minute. A day where
+the sun or moon stays up or down (the polar night, the midnight sun, a
+circumpolar winter full moon), or never gets as deep as a twilight, simply
+lacks those events. They are computed with
+[PyEphem](https://rhodesmill.org/pyephem/).
 
 ## Planned features
 
@@ -47,6 +70,10 @@ Some example use-cases:
 All forecasts come from [Open-Meteo](https://open-meteo.com/): the forecast,
 ensemble and marine APIs. Open-Meteo's free API is for **non-commercial use
 only**. Commercial users need an Open-Meteo subscription.
+
+The planetary K-index forecast for `aurora` alerts comes from NOAA's
+[Space Weather Prediction Center](https://www.swpc.noaa.gov/), in the
+public domain. It is only fetched when an alert asks for it.
 
 ## Installation
 
@@ -70,7 +97,18 @@ weather-planner forecast home --json          # for scripts and AI assistants
 weather-planner alerts                        # alerts for the default place
 weather-planner alerts --json
 weather-planner alerts --write                # and put them in the calendar
+weather-planner sky 2026-12-22 2027-01-01     # the sky at the default place, in local time
+weather-planner sky 2026-12-22 --place home --no-twilight
+weather-planner sky 2026-12-22 2027-01-01 --write   # and put it in the calendar
+weather-planner sky 2026-12-22 2027-01-01 --place home --clear   # gone from home
 ```
+
+`sky` takes the dates in this computer's timezone, or `--tz`. With
+`--write`, the place's sky events on those dates are replaced by the
+ones computed, so a rerun adds nothing twice. Having left a place early,
+`--clear` deletes its sky events on the dates given, without writing new
+ones. The sky is not on the hourly timer; run it for the days ahead
+whenever you move.
 
 ## Configuration
 
@@ -151,21 +189,29 @@ Conditions, all of which must hold within a window (make two alerts for
 unit: `25 kn`, `90 km/h`, `7 bft` meaning force 7 or more), `rain` (mm,
 with `probability`, default 0.5), `temperature_below`, `temperature_above`
 (°C), `cape` (J/kg), `waves` (significant wave height in m, from the
-marine forecast at the place's `forecast_point`) and `sunshine` (hours of
-sunshine in the window, e.g. `2h` or `90m`). Thresholds are inclusive.
+marine forecast at the place's `forecast_point`), `sunshine` (hours of
+sunshine in the window, e.g. `2h` or `90m`), `snow` (cm of snowfall in
+the window), `cloud_cover_below` (per cent; a clear sky), `sun_below`
+(degrees: the sun no higher than this all through the window; `-6`,
+`-12` and `-18` are the ends of civil, nautical and astronomical
+twilight) and `aurora` (the planetary K-index, 0-9, from NOAA's
+three-day forecast). Thresholds are inclusive. Like the temperature,
+`cloud_cover_below` holds when any hour of the window is clear enough
+(in the `worst`-th clearest model), unless `mean` averages the window.
 
 Settings: `window` (1h-24h, default 3h), `horizon` (up to 16d), `lead`,
 `event` (true by default, false, a summary, or a mapping of properties),
 `task` (a summary, or a mapping of properties with a `summary`; no task
 without it), `worst`, `mean` (true: the mean over the window of the
 wind, gust, temperature or CAPE conditions instead of the worst hour,
-e.g. a whole day's mean temperature with `window: 24h`), and
+e.g. a whole day's mean temperature with `window: 24h`, or the mean
+cloud cover), and
 `direction`: a sector such as `135-225` or `315-45`, clockwise and
 inclusive, outside which wind (for `wind`, `gust` and `effective_gust`)
 and waves (for `waves`, by the wave direction) do not count; with
 `mean`, an hour of wind from outside the sector counts as calm.
 
-A `mean` or `sunshine` alert only looks at whole windows: one cut short
+A `mean`, `sunshine` or `snow` alert only looks at whole windows: one cut short
 by the horizon or the end of the forecast does not count, since part of
 a day says little about its mean. Such an alert reports no wind
 direction.
@@ -207,13 +253,30 @@ The forecast models disagree. Each condition looks at the `worst`-th worst
 model: 1 (the default) alerts if any model says so, 2 ignores the single
 most pessimistic model, and so on. With fewer models than that, the least
 bad one counts. The marine forecast has only one model, so `worst` does
-not apply to `waves`. For `mean` and `sunshine`, each hour takes the
+not apply to `waves`. For `mean`, `sunshine` and `snow`, each hour takes the
 `worst`-th worst model, and those hours are averaged or summed; for
 `sunshine` the worst model is the sunniest one, so `worst: 2` ignores
-the sunniest. The effective gust combines the `worst`-th strongest gust
+the sunniest, and for `cloud_cover_below` the worst model is the
+clearest. The effective gust combines the `worst`-th strongest gust
 with the `worst`-th least sheltered direction, even when they come from
 different models. Rain is taken from the ensemble instead, as the share of
 members with more than the given amount in the window.
+
+The aurora needs the dark and a clear sky as much as a high Kp. Under the
+auroral oval (northern Scandinavia, Iceland, Alaska) Kp 2 or 3 will often
+do; further south it takes more. Kp is given per three hours, like the
+default window:
+
+```yaml
+alerts:
+  aurora:
+    aurora: 2
+    sun_below: -12            # dark enough
+    cloud_cover_below: 30
+    mean: true                # the window's mean cloud cover
+    worst: 2
+    horizon: 3d               # as far as the Kp forecast goes
+```
 
 Consecutive windows that meet the conditions merge into one alert, which
 reports the worst values. Windows sit on a fixed grid of their own length
@@ -242,6 +305,11 @@ alert that has begun keeps its start, and its task its deadline.
 
 A closed task only holds back a new one while it overlaps the alert, and an
 event deleted by hand comes back on the next run while the alert lasts.
+
+Sky events (`sky --write`) carry the category too, but are kept apart from
+the alerts by an `X-PYCAL-WEATHER-PLANNER-SKY` property naming the kind of
+event; an alert run never touches them, and a `sky --write` run only
+replaces the place's sky events on the dates it was given.
 
 Why it works this way is in
 [docs/design/CALENDAR_SYNC.md](docs/design/CALENDAR_SYNC.md).

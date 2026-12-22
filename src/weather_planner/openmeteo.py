@@ -28,6 +28,7 @@ FORECAST_VARIABLES = (
     "wind_direction_10m",
     "wind_gusts_10m",
     "sunshine_duration",
+    "cloud_cover",
 )
 ENSEMBLE_VARIABLES = ("precipitation", "wind_gusts_10m", "wind_speed_10m")
 MARINE_VARIABLES = (
