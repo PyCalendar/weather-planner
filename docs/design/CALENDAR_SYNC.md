@@ -113,6 +113,18 @@ hours, and an overdue "prepare for …" task would never look overdue.
 * **Unmatched items** whose span lies wholly in the future are deleted, open
   tasks included. Items that have started, or are in the past, stay as
   history.
+* **Items of a rule that could not be evaluated**, because the ensemble or
+  marine forecast it needs could not be fetched, are neither updated nor
+  deleted. No alert then means no answer, not good weather.
+
+Since the tool runs unattended, a warning on stderr would only reach the
+journal. The rules not evaluated are therefore also named in an event at the
+place, matched like an alert's, with the reserved key `not-checked`. It runs
+from the first failed run to the end of the day the longest horizon ends (or
+until the user leaves the place), rather than exactly to the horizon, which would rewrite it every hour. It is
+the one item that is deleted after it has begun: once the rules are evaluated
+again, it is wrong. When the main forecast fails, nothing at the place is
+evaluated or written, and there is no such event.
 
 Deleting an open task whose alert vanished also deletes whatever the user
 changed on it (priority, notes, a moved deadline). That is a known open

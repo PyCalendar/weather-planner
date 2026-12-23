@@ -6,7 +6,8 @@ at the same place (its ``LOCATION`` is the place's name and its ``GEO`` is
 near the place's position), was written for the same rule and its time
 overlaps the alert's.  Items for alerts
 that are gone are deleted, as long as they lie wholly in the future and, for
-a task, it is still open.
+a task, it is still open.  Items for a rule that could not be evaluated are
+kept: no alert then means no answer, not good weather.
 
 The user, or the calendar system, may move a task's deadline: the deadline
 weather-planner last wrote is kept in ``X-PYCAL-WEATHER-PLANNER-DUE``, and a task
@@ -21,7 +22,7 @@ the task's deadline) forward every hour would say nothing new.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timezone
@@ -33,7 +34,7 @@ from calendaring import Component, SyncItem, SyncTask, Workspace
 from icalendar_searcher import Searcher
 
 from .alerts import Alert
-from .config import OWN_PREFIX
+from .config import NOT_CHECKED, OWN_PREFIX
 from .itinerary import Move
 from .places import Place, distance_km
 from .sky import SkyEvent, summary
@@ -286,13 +287,21 @@ def _create(collection: Any, place: Place, a: Alert, kind: str) -> SyncItem:
 
 
 def _sync_kind(
-    collection: Any, searched: list[Any], place: Place, alerts: list[Alert], now: datetime, kind: str, report: Report
+    collection: Any,
+    searched: list[Any],
+    place: Place,
+    alerts: list[Alert],
+    now: datetime,
+    kind: str,
+    report: Report,
+    unchecked: Collection[str],
 ) -> None:
     """Bring the events (or tasks) for *place* in line with *alerts*.
 
     Every alert is matched to an existing item (updated), or gets a new one
     (created in *collection*).  Existing items are looked for in all of
-    *searched*; those left unmatched are deleted if still in the future.
+    *searched*; those left unmatched are deleted if still in the future,
+    unless their rule is among the *unchecked*.
     """
     label = "event" if kind == EVENT else "task"
     existing = _own_for_place(searched, place, kind)
@@ -319,11 +328,13 @@ def _sync_kind(
 
     # Whatever no alert claimed is stale: the forecast no longer warrants it.
     for item in existing:
-        if item.uid in used:
+        if item.uid in used or _rule(item.component) in unchecked:
             continue
-        start, _ = _span(item)
+        start, end = _span(item)
         # Past and ongoing items are history; open tasks are the only tasks to remove.
-        if start >= now and not (kind == TODO and _closed(item)):
+        # A notice about unchecked alerts has always begun, and is wrong once they are checked.
+        stale = end > now if _rule(item.component) == NOT_CHECKED else start >= now
+        if stale and not (kind == TODO and _closed(item)):
             report.deleted.append(f"{label}: {item.component['SUMMARY']}")
             item.delete()
 
@@ -334,14 +345,17 @@ def _searched(calendars: Calendars, target: Any, component: Component) -> list[A
     return [target, *others]
 
 
-def sync(calendars: Calendars, place: Place, alerts: list[Alert], now: datetime) -> Report:
+def sync(
+    calendars: Calendars, place: Place, alerts: list[Alert], now: datetime, unchecked: Collection[str] = ()
+) -> Report:
     """Bring weather-planner's events and tasks for *place* in line with *alerts*, the latest forecast.
 
     Each alert should have an event (when its rule gives one a ``summary``)
     and a task (when its rule has a ``task``).  Items written on earlier runs
     are updated to match; missing ones are created; ours that no alert
     accounts for any more are deleted, within the limits described in the
-    module docstring.  Items for other places, and items weather-planner did
+    module docstring.  *unchecked* names the rules that could not be evaluated,
+    whose items are left as they are.  Items for other places, and items weather-planner did
     not write, are left alone.
     """
     report = Report()
@@ -354,6 +368,7 @@ def sync(calendars: Calendars, place: Place, alerts: list[Alert], now: datetime)
         now,
         EVENT,
         report,
+        unchecked,
     )
     _sync_kind(
         tasks,
@@ -363,6 +378,7 @@ def sync(calendars: Calendars, place: Place, alerts: list[Alert], now: datetime)
         now,
         TODO,
         report,
+        unchecked,
     )
     return report
 

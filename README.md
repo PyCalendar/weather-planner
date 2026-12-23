@@ -169,6 +169,15 @@ A name in `watch` or in a place's list may be given only once. If one
 place's forecast fails, the others are still checked and written, and
 the run exits with 1.
 
+If only the ensemble forecast (for `rain`) or the marine forecast (for
+`waves`) fails, the alerts that do not need it are still checked. The rest are
+named in a `NOT CHECKED` line, under `not_checked` with `--json`, and with
+`--write` in an event at the place, which goes away once they have been
+checked again. Until then their items from earlier runs stay in the calendar
+as they were. Such a run also exits with 1, so the systemd service shows as
+failed; the timer still starts the next run. No alert may be called
+`not-checked`.
+
 ### Following the calendar
 
 The places in `watch` stay put, like a boat left in a marina. For the
@@ -225,7 +234,7 @@ Not handled yet:
   for its places until they pass.
 
 With several places, `--json` gives `{"places": [{"place": ..., "alerts":
-[...]}, ...]}`; with one, that place's object as before.
+[...], "not_checked": [...]}, ...]}`; with one, that place's object as before.
 
 ```yaml
 horizon: 48h                  # how far ahead to look; default for all alerts
@@ -360,7 +369,7 @@ the same alert as before when it is at the same place (`LOCATION` is the
 place's name, `GEO` its position, and a `GEO` more than 5 km off is another
 place), was written for the same alert name and overlaps in time; it is updated in place. Items for alerts that are gone
 are deleted, if they lie wholly in the future and, for tasks, are still
-open. Completed and cancelled tasks are never touched, and a deadline that
+open; not when the alert could not be checked. Completed and cancelled tasks are never touched, and a deadline that
 was moved after weather-planner set it is kept. When weather-planner
 moves a deadline, a task's `DTSTART` (if any) moves along with it. An
 alert that has begun keeps its start, and its task its deadline.

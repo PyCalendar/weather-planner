@@ -50,6 +50,8 @@ WIND_CONDITIONS = ("effective_gust", "gust", "wind")
 DIRECTIONAL = (*WIND_CONDITIONS, "waves")
 # weather-planner's private X-properties all start with this.
 OWN_PREFIX = "X-PYCAL-WEATHER-PLANNER"
+# The name of the calendar notice about alerts that could not be checked; no alert may have it.
+NOT_CHECKED = "not-checked"
 # Properties weather-planner (or the calendar client or server) writes or relies on itself,
 # and the component delimiters; the configuration may not set them.
 MANAGED_PROPERTIES = {
@@ -107,6 +109,8 @@ class AlertRule:
 
 def parse_alert(name: str, data: Any, horizon: timedelta = DEFAULT_HORIZON) -> AlertRule:
     _check_name("alert", name)
+    if name == NOT_CHECKED:
+        raise ValueError(f"alert {name}: the name is reserved")
     if not isinstance(data, dict):
         raise ValueError(f"alert {name}: must be a mapping of conditions and settings")
     unknown = set(data) - set(CONDITIONS) - _SETTINGS

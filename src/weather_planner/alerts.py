@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .config import DIRECTIONAL, WIND_CONDITIONS, AlertRule
+from .config import DIRECTIONAL, NOT_CHECKED, WIND_CONDITIONS, AlertRule
 from .openmeteo import Ensemble, Forecast, Marine, value_at, window_indices
 from .places import Place, Sector, compass_name
 from .probability import probability_exceeds
@@ -37,11 +37,19 @@ SERIES = {
     "snow": ("snowfall", True),
     "cloud_cover_below": ("cloud_cover", False),
 }
+# Condition -> the forecast it needs besides the main one
+EXTRA_FORECASTS = {"rain": "ensemble", "waves": "marine"}
 # Summed over the window, the n-th worst model hour by hour
 SUMMED = ("sunshine", "snow")
 # How often the sun's altitude is looked at within a window
 SUN_STEP = timedelta(minutes=10)
 DIRECTION = "wind_direction_10m"
+
+Spans = list[tuple[datetime, datetime]]
+
+
+def _hour(t: datetime) -> datetime:
+    return t.replace(minute=0, second=0, microsecond=0)
 
 
 def _nth(items: Sequence[Any], n: int) -> Any:
@@ -97,6 +105,7 @@ class Alert:
     values: dict[str, float]  # per condition, the worst over the alert (rain: the highest probability)
     direction: float | None = None
     wind_unit: str = "m/s"
+    note: str | None = None  # the description, instead of one made from the values
 
     @property
     def name(self) -> str:
@@ -118,6 +127,8 @@ class Alert:
         return self.start - self.rule.lead if self.rule.task is not None else None
 
     def describe(self, wind_unit: str = "m/s") -> str:
+        if self.note is not None:
+            return self.note
         source = _source(self.values)
         parts = []
         for condition, value in self.values.items():
@@ -172,6 +183,50 @@ class Alert:
             "task": self.task,
             "task_due": self.task_due.isoformat() if self.task_due else None,
         }
+
+
+@dataclass
+class Unchecked:
+    """A rule that could not be evaluated, which says nothing about the weather."""
+
+    rule: AlertRule
+    missing: list[str]  # the forecasts it needs that could not be had
+    spans: Spans  # when it applies
+
+    def to_json(self) -> dict[str, Any]:
+        return {"name": self.rule.name, "missing": self.missing}
+
+
+def unchecked_summary(unchecked: Sequence[Unchecked]) -> str:
+    """One line naming the rules that were not evaluated, and why."""
+    by_cause: dict[str, list[str]] = {}
+    for u in unchecked:
+        by_cause.setdefault(" or ".join(u.missing), []).append(u.rule.name)
+    return "NOT CHECKED: " + "; ".join(f"{', '.join(names)} (no {cause} forecast)" for cause, names in by_cause.items())
+
+
+def unchecked_notice(unchecked: Sequence[Unchecked], now: datetime) -> Alert:
+    """The rules that were not evaluated, as an event for the calendar.
+
+    One reaching the horizon lasts through that day, so that it is not
+    rewritten every hour while the forecast stays away.
+    """
+    hour = _hour(now)
+    ends = []
+    for u in unchecked:
+        for _, end in u.spans:
+            midnight = end.replace(hour=0)
+            if end >= hour + u.rule.horizon and end != midnight:
+                end = midnight + timedelta(days=1)
+            ends.append(end)
+    start = max(hour, min(s for u in unchecked for s, _ in u.spans))
+    note = (
+        f"{unchecked_summary(unchecked)}\n"
+        "These alerts could not be evaluated: that there is none does not mean there is no danger. "
+        "Any already in the calendar come from an earlier forecast."
+    )
+    rule = AlertRule(NOT_CHECKED, {}, event=unchecked_summary(unchecked))
+    return Alert(rule, start, max(ends), {}, note=note)
 
 
 def _source(conditions: Iterable[str]) -> str | None:
