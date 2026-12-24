@@ -231,7 +231,7 @@ def _extra_forecast(place: Place, name: str, fetch: Callable[[], T]) -> T | None
 def _place_alerts(
     client: Client, place: Place, rules: list[AlertRule], wind_unit: str, now: datetime, kp: KpForecast | None = None
 ) -> tuple[list[Alert], list[Unchecked]]:
-    """The alerts *rules* give at *place*, and the rules left unchecked for want of the ensemble or marine forecast.
+    """The alerts *rules* give at *place*, and the rules left unchecked for want of a forecast besides the main one.
 
     Raises ValueError when the main forecast fails."""
     if not rules:
@@ -246,7 +246,8 @@ def _place_alerts(
         ens = _extra_forecast(place, "ensemble", lambda: client.ensemble(lat, lon, days=days))
     if "marine" in wanted:
         marine = _extra_forecast(place, "marine", lambda: client.marine(lat, lon, days=days))
-    failed = {name for name, got in (("ensemble", ens), ("marine", marine)) if name in wanted and got is None}
+    extra = {"ensemble": ens, "marine": marine, "Kp": kp}
+    failed = {name for name in wanted if extra[name] is None}
     if marine is not None:
         warning = wave_data_warning(marine, now, max(r.horizon for r in rules if "waves" in r.conditions))
         if warning:
@@ -360,8 +361,8 @@ def cmd_alerts(args: argparse.Namespace) -> int:
     if any("aurora" in r.conditions for t in targets for r, _ in t.rules.values()):
         try:
             kp = fetch_kp()
-        except ValueError as e:  # the places with aurora alerts fail below, leaving their calendar items be
-            print(e, file=sys.stderr)
+        except ValueError as e:  # the aurora alerts are left unchecked below
+            print(f"warning: {e}", file=sys.stderr)
     for target in targets:  # one place's failure leaves the others' calendar items current
         place = target.place
         rules = [r for r, _ in target.rules.values()]

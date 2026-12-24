@@ -169,8 +169,8 @@ A name in `watch` or in a place's list may be given only once. If one
 place's forecast fails, the others are still checked and written, and
 the run exits with 1.
 
-If only the ensemble forecast (for `rain`) or the marine forecast (for
-`waves`) fails, the alerts that do not need it are still checked. The rest are
+If only the ensemble forecast (for `rain`), the marine forecast (for
+`waves`) or the Kp forecast (for `aurora`) fails, the alerts that do not need it are still checked. The rest are
 named in a `NOT CHECKED` line, under `not_checked` with `--json`, and with
 `--write` in an event at the place, which goes away once they have been
 checked again. Until then their items from earlier runs stay in the calendar

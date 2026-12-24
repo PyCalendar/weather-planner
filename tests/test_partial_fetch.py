@@ -15,6 +15,7 @@ from weather_planner import cli
 from weather_planner.calendar import Calendars
 from weather_planner.config import parse_alert
 from weather_planner.openmeteo import ENSEMBLE_URL, FORECAST_URL, MARINE_URL, Client
+from weather_planner.swpc import KpForecast
 
 NOW = datetime(2026, 11, 12, 6, tzinfo=timezone.utc)
 CONFIG = """
@@ -284,3 +285,29 @@ def test_no_notice_from_where_the_user_is_not(
 def test_the_notices_name_is_reserved() -> None:
     with pytest.raises(ValueError, match="reserved"):
         parse_alert("not-checked", {"gust": 1})
+
+
+def test_a_failed_kp_forecast_leaves_the_other_alerts(
+    web: Web, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kp = KpForecast([(NOW + timedelta(hours=3 * k), 5.0) for k in range(24)])
+    monkeypatch.setattr(cli, "fetch_kp", lambda: kp)
+    Path(config).write_text(CONFIG + "  aurora: {aurora: 3, event: false, task: look up}\n")
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    assert tasks(collection) == ALL_TASKS | {"look up"}
+    capsys.readouterr()
+
+    def no_kp() -> KpForecast:
+        raise ValueError("the Kp forecast from SWPC: down")
+
+    monkeypatch.setattr(cli, "fetch_kp", no_kp)
+    monkeypatch.setattr(cli, "_now", lambda: NOW - timedelta(hours=6))  # all items are ahead, so may be deleted
+    assert cli.main(["--config", config, "alerts", "--write", "--json"]) == 1
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert {a["name"] for a in out["alerts"]} == {"calm", "rain", "swell", "blow"}
+    assert [u["name"] for u in out["not_checked"]] == ["aurora"]
+    assert "SWPC: down" in captured.err
+    assert tasks(collection) == ALL_TASKS | {"look up"}
+    [notice] = notices(collection)
+    assert str(notice["SUMMARY"]) == "NOT CHECKED: aurora (no Kp forecast)"

@@ -113,8 +113,8 @@ hours, and an overdue "prepare for …" task would never look overdue.
 * **Unmatched items** whose span lies wholly in the future are deleted, open
   tasks included. Items that have started, or are in the past, stay as
   history.
-* **Items of a rule that could not be evaluated**, because the ensemble or
-  marine forecast it needs could not be fetched, are neither updated nor
+* **Items of a rule that could not be evaluated**, because the ensemble,
+  marine or Kp forecast it needs could not be fetched, are neither updated nor
   deleted. No alert then means no answer, not good weather.
 
 Since the tool runs unattended, a warning on stderr would only reach the

@@ -38,7 +38,7 @@ SERIES = {
     "cloud_cover_below": ("cloud_cover", False),
 }
 # Condition -> the forecast it needs besides the main one
-EXTRA_FORECASTS = {"rain": "ensemble", "waves": "marine"}
+EXTRA_FORECASTS = {"rain": "ensemble", "waves": "marine", "aurora": "Kp"}
 # Summed over the window, the n-th worst model hour by hour
 SUMMED = ("sunshine", "snow")
 # How often the sun's altitude is looked at within a window
