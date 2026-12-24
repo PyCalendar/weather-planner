@@ -111,7 +111,9 @@ def _check(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Open-Meteo error: {data.get('reason', 'unknown')}")
     if data.get("utc_offset_seconds", 0) != 0:
         raise ValueError("Open-Meteo response is not in UTC; request it with timezone=UTC")
-    hourly: dict[str, Any] = data["hourly"]
+    hourly = data.get("hourly")
+    if not isinstance(hourly, dict) or "time" not in hourly or "latitude" not in data or "longitude" not in data:
+        raise ValueError("Open-Meteo response without hourly data")
     return hourly
 
 
@@ -184,7 +186,9 @@ class _Session(Protocol):
 
 
 class Client:
-    """A thin client for the three Open-Meteo endpoints."""
+    """A thin client for the three Open-Meteo endpoints.
+
+    Its methods raise ValueError when the forecast cannot be had, whatever the reason."""
 
     def __init__(self, session: _Session | None = None, timeout: float = 30.0) -> None:
         if session is None:
@@ -202,17 +206,25 @@ class Client:
             "forecast_days": days,
             **params,
         }
-        response = self.session.get(url, params=query, timeout=self.timeout)
+        try:
+            response = self.session.get(url, params=query, timeout=self.timeout)
+        except Exception as e:  # each HTTP library has its own; to the caller all mean no forecast
+            raise ValueError(f"Open-Meteo: {e}") from e
         try:
             data = response.json()
-        except ValueError:
+        except Exception:  # not JSON, or cut off
             data = None
         if isinstance(data, dict) and data.get("error"):
             # Open-Meteo explains a 400 in the body; that beats a bare HTTP error
             raise ValueError(f"Open-Meteo error: {data.get('reason', 'unknown')}")
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except Exception as e:
+            raise ValueError(f"Open-Meteo: {e}") from e
         if not isinstance(data, dict):
             raise ValueError(f"unexpected response from {url}")
+        if not _check(data)["time"]:
+            raise ValueError("Open-Meteo: a forecast without any hours")
         return data
 
     def forecast(
@@ -251,7 +263,10 @@ class Client:
             models=model,
             wind_speed_unit="ms",
         )
-        return parse_ensemble(data)
+        ens = parse_ensemble(data)
+        if "precipitation" in variables and "precipitation" not in ens.members:
+            raise ValueError("Open-Meteo: an ensemble forecast without precipitation")
+        return ens
 
     def marine(
         self,

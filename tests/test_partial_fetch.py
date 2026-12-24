@@ -50,9 +50,11 @@ class Web:
     def __init__(self, answers: dict[str, Any]) -> None:
         self.good = {url: Response(data) for url, data in answers.items()}
         self.answers: dict[str, Any] = dict(self.good)
+        self.only: float | None = None  # fail at this latitude only
 
     def get(self, url: str, params: dict[str, Any], timeout: float) -> Response:
-        answer = self.answers[url]
+        answers = self.good if self.only not in (None, params["latitude"]) else self.answers
+        answer = answers[url]
         if isinstance(answer, Exception):
             raise answer
         assert isinstance(answer, Response)
@@ -111,16 +113,21 @@ def notices(collection: Any) -> list[Any]:
     return [e.component for e in collection.events() if str(e.component["SUMMARY"]).startswith("NOT CHECKED")]
 
 
-@pytest.mark.parametrize(
+every_failure = pytest.mark.parametrize(
     "how",
     [
         Response({"error": True, "reason": "overloaded"}, 400),
         Response(None, 502),
+        Response(None),
         Response({"latitude": 1, "longitude": 2}),
+        Response({"latitude": 1, "longitude": 2, "hourly": {"time": [], "wind_gusts_10m_gfs_seamless": []}}),
         niquests.ConnectionError("no route to api.invalid"),
     ],
-    ids=["api-error", "http-error", "malformed", "network"],
+    ids=["api-error", "http-error", "not-json", "malformed", "empty", "network"],
 )
+
+
+@every_failure
 @pytest.mark.parametrize(
     ("url", "source", "checked", "skipped"),
     [
@@ -176,6 +183,36 @@ def test_the_main_forecast_failing_leaves_the_calendar_alone(web: Web, config: s
     assert cli.main(["--config", config, "alerts", "--write"]) == 1
     assert tasks(collection) == ALL_TASKS
     assert notices(collection) == []
+
+
+@every_failure
+def test_the_main_forecast_failing_at_one_place_leaves_the_others(
+    web: Web, config: str, collection: Any, capsys: pytest.CaptureFixture[str], how: Any
+) -> None:
+    text = CONFIG.replace("places:\n", "watch: [cabin, home]\nplaces:\n  cabin: {position: [60.0, 5.0]}\n")
+    Path(config).write_text(text)
+    web.fail(FORECAST_URL, how=how)
+    web.only = 60.0
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    assert "cabin: " in capsys.readouterr().err
+    assert {str(t.component["LOCATION"]) for t in collection.tasks()} == {"home"}
+    assert tasks(collection) == ALL_TASKS
+
+
+def test_an_ensemble_without_rain_at_one_place_leaves_the_others(
+    web: Web, config: str, collection: Any, ensemble_json: dict[str, Any]
+) -> None:
+    text = CONFIG.replace("places:\n", "watch: [cabin, home]\nplaces:\n  cabin: {position: [60.0, 5.0]}\n")
+    Path(config).write_text(text)
+    hourly = {k: v for k, v in ensemble_json["hourly"].items() if not k.startswith("precipitation")}
+    web.fail(ENSEMBLE_URL, how=Response({**ensemble_json, "hourly": hourly}))
+    web.only = 60.0
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    rainy = {str(t.component["LOCATION"]) for t in collection.tasks() if str(t.component["SUMMARY"]) == "close hatches"}
+    assert rainy == {"home"}
+    assert tasks(collection) == ALL_TASKS
+    [notice] = notices(collection)
+    assert str(notice["LOCATION"]) == "cabin"
 
 
 def test_earlier_items_of_an_unchecked_rule_are_kept(
