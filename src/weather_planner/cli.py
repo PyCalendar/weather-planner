@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, TypeVar
@@ -16,6 +16,7 @@ from calendaring.errors import CalendaringError
 
 from .alerts import (
     EXTRA_FORECASTS,
+    MAIN,
     Alert,
     Spans,
     Unchecked,
@@ -24,8 +25,9 @@ from .alerts import (
     unchecked_notice,
     unchecked_summary,
     unchecked_times,
+    without_forecast,
 )
-from .calendar import Report, find_moves, open_calendars, prune_sky, sync, sync_sky
+from .calendar import Report, find_moves, open_calendars, prune_notices, prune_sky, sync, sync_notice, sync_sky
 from .config import AlertRule, Config, load_config
 from .itinerary import LOOKBACK, Stay, clip, timeline
 from .openmeteo import (
@@ -42,10 +44,13 @@ from .openmeteo import (
 from .places import Place, compass_name, parse_twilight
 from .probability import probability_exceeds
 from .sky import local_span, sky_events, summary
+from .state import Failing, load_failing, save_failing
 from .swpc import KpForecast, fetch_kp
 from .units import to_unit
 
 RAIN_THRESHOLD_MM = 0.1
+# How long a place may be without a forecast, or data in it, before the calendar says so: a short dropout is no news
+FORECAST_GRACE = timedelta(hours=6)
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 FOREVER = datetime.max.replace(tzinfo=timezone.utc)
 MAX_HOURS = MAX_DAYS * 24
@@ -239,12 +244,13 @@ def _extra_forecast(place: Place, name: str, fetch: Callable[[], T]) -> T | None
 
 def _place_alerts(
     client: Client, place: Place, rules: list[AlertRule], wind_unit: str, now: datetime, kp: KpForecast | None = None
-) -> tuple[list[Alert], list[Unchecked]]:
-    """The alerts *rules* give at *place*, and the rules left unchecked somewhere for want of data.
+) -> tuple[list[Alert], list[Unchecked], set[str]]:
+    """The alerts *rules* give at *place*, and the rules left unchecked somewhere for want of data,
+    and the forecasts besides the main one that could not be had.
 
     Raises ValueError when the main forecast fails."""
     if not rules:
-        return [], []
+        return [], [], set()
     horizon = max(r.horizon for r in rules)
     days = forecast_days(-(-horizon // timedelta(hours=1)))
     lat, lon = place.forecast_point
@@ -262,7 +268,8 @@ def _place_alerts(
         alerts += found
         if left is not None:
             unchecked.append(left)
-    return alerts, unchecked
+    extra = {"ensemble": ens, "marine": marine, "Kp": kp}
+    return alerts, unchecked, {name for name in wanted if extra[name] is None}
 
 
 @dataclass
@@ -309,8 +316,30 @@ def _stays(config: Config, start: datetime, end: datetime) -> list[Stay]:
     return timeline(moves, places, fallback, start, end, config.follow.snap_km, config.follow.min_stay)
 
 
-def _targets(config: Config, spec: str | None, now: datetime) -> list[Target]:
-    """The places to check, with their alerts; raises KeyError, ValueError or CalendaringError."""
+def _remember(before: Failing, failing: Failing) -> bool:
+    """Store *failing* if it differs from *before*, what is stored; whether that went well."""
+    if failing != before:
+        try:
+            save_failing(failing)
+        except OSError as e:
+            print(f"warning: cannot remember since when the forecast fails: {e}", file=sys.stderr)
+            return False
+    return True
+
+
+def _note_unchecked(names: Iterable[str], now: datetime) -> None:
+    """Remember that the places had no forecast at *now*, as the run ends before asking for one."""
+    before = load_failing()
+    failing = {name: dict(sources) for name, sources in before.items()}
+    for name in names:
+        failing.setdefault(name, {}).setdefault(MAIN, now)
+    _remember(before, failing)
+
+
+def _targets(config: Config, spec: str | None, now: datetime, write: bool = False) -> list[Target]:
+    """The places to check, with their alerts; raises KeyError, ValueError or CalendaringError.
+
+    With *write*, a calendar that cannot be read is remembered as a failed check of the places known without it."""
     if spec is not None:
         target = Target(config.resolve_place(spec))
         for rule in config.rules_for(spec):
@@ -326,7 +355,13 @@ def _targets(config: Config, spec: str | None, now: datetime) -> list[Target]:
         names = {*config.follow.alerts, *(n for names in config.place_alerts.values() for n in names)}
         horizon = max((config.alerts[n].horizon for n in names), default=timedelta(0))
         end = now + horizon
-        for stay in _stays(config, now, end):
+        try:
+            stays = _stays(config, now, end)
+        except (CalendaringError, ValueError):
+            if write:
+                _note_unchecked([*targets, *([config.default_place] if config.default_place else [])], now)
+            raise
+        for stay in stays:
             target = targets.setdefault(stay.place.name, Target(stay.place))
             # The stays are cut to [now, end); an alert should not be, or its start and end
             # would move with the clock and every run rewrite it.
@@ -342,7 +377,7 @@ def cmd_alerts(args: argparse.Namespace) -> int:
         config = load_config(args.config)
         if not config.alerts:
             raise ValueError("no alerts configured")
-        targets = _targets(config, args.place, now)
+        targets = _targets(config, args.place, now, args.write)
         if not targets and config.follow is not None:
             print("nowhere on the itinerary, and no default_place: nothing to check", file=sys.stderr)
             return 0
@@ -357,6 +392,15 @@ def cmd_alerts(args: argparse.Namespace) -> int:
     client = Client()
     found = []
     failed = False
+    remembered = load_failing() if args.write else {}
+    names = {t.place.name for t in targets}
+    # A run for all places forgets those no longer checked.  A time to come is from a clock that was ahead.
+    failing = {
+        name: {source: min(since, now) for source, since in sources.items()}
+        for name, sources in remembered.items()
+        if args.place is not None or name in names
+    }
+    down = []  # without the main forecast
     kp = None
     if any("aurora" in r.conditions for t in targets for r, _ in t.rules.values()):
         try:
@@ -367,7 +411,7 @@ def cmd_alerts(args: argparse.Namespace) -> int:
         place = target.place
         rules = [r for r, _ in target.rules.values()]
         try:
-            alerts, unchecked = _place_alerts(client, place, rules, config.wind_unit, now, kp)
+            alerts, unchecked, troubled = _place_alerts(client, place, rules, config.wind_unit, now, kp)
             unchecked = target.restrict_unchecked(unchecked)
             # Their items are kept, but that no forecast reaches so far is no news
             keep = {u.rule.name: u.spans + u.beyond for u in unchecked}
@@ -376,12 +420,34 @@ def cmd_alerts(args: argparse.Namespace) -> int:
                 print(f"warning: {place.name}: {unchecked_summary(unchecked)}", file=sys.stderr)
                 failed = True
             found.append((place, target.restrict(alerts), unchecked, keep))
+            troubled.update(source for u in unchecked for source in u.missing)
+            earlier = failing.pop(place.name, {})
+            if troubled:
+                failing[place.name] = {source: earlier.get(source, now) for source in troubled}
         except ValueError as e:
             print(f"{place.name}: {e}" if len(targets) > 1 else e, file=sys.stderr)
             failed = True
+            failing.setdefault(place.name, {}).setdefault(MAIN, now)  # the others were not tried
+            down.append(target)
+    stored = _remember(remembered, failing) if args.write else True
+
+    def tell(place: Place, source: str) -> bool:
+        """Whether the calendar should say that *source* fails: after a while, or now if that will be forgotten."""
+        since = failing[place.name][source]
+        return now - since >= FORECAST_GRACE or not (stored or remembered.get(place.name, {}).get(source) == since)
+
+    overdue = []
+    for target in down:
+        place = target.place
+        if tell(place, MAIN):
+            since = failing[place.name][MAIN]
+            unchecked = target.restrict_unchecked([without_forecast(r, now, since) for r, _ in target.rules.values()])
+            if unchecked:
+                overdue.append((place, unchecked_notice(unchecked, now)))
     if not found:
-        return 1
-    if args.json:
+        if not (args.write and overdue):
+            return 1
+    elif args.json:
         output = [
             {
                 "place": place.name,
@@ -403,10 +469,18 @@ def cmd_alerts(args: argparse.Namespace) -> int:
         try:
             with open_calendars(config.config_section) as calendars:
                 for place, alerts, unchecked, keep in found:
-                    if unchecked:  # whoever reads the calendar must not take silence for good weather
-                        alerts = [*alerts, unchecked_notice(unchecked, now)]
+                    # whoever reads the calendar must not take silence for good weather
+                    lasting = [u for u in unchecked if any(tell(place, source) for source in u.missing)]
+                    if lasting:
+                        alerts = [*alerts, unchecked_notice(lasting, now)]
                     report = sync(calendars, place, alerts, now, keep)
                     print_report(report, sys.stderr if args.json else sys.stdout)
+                for place, notice in overdue:
+                    report = sync_notice(calendars, place, notice, now)
+                    print_report(report, sys.stderr if args.json else sys.stdout)
+                if args.place is None:
+                    places = [*config.places.values(), *(t.place for t in targets)]
+                    print_report(prune_notices(calendars, places, now), sys.stderr if args.json else sys.stdout)
         except (CalendaringError, ValueError) as e:
             print(f"calendar: {e}", file=sys.stderr)
             return 1

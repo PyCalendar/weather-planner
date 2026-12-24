@@ -107,6 +107,12 @@ def config(tmp_path: Path) -> str:
     return str(f)
 
 
+@pytest.fixture
+def no_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have the calendar tell at once what was not checked."""
+    monkeypatch.setattr(cli, "FORECAST_GRACE", timedelta(0))
+
+
 def tasks(collection: Any) -> set[str]:
     return {str(t.component["SUMMARY"]) for t in collection.tasks()}
 
@@ -172,6 +178,7 @@ def test_nothing_is_reported_unchecked_when_all_is_well(
     assert notices(collection) == []
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_both_failing_leaves_the_plain_rules(web: Web, config: str, collection: Any) -> None:
     web.fail(ENSEMBLE_URL, MARINE_URL)
     assert cli.main(["--config", config, "alerts", "--write"]) == 1
@@ -203,6 +210,7 @@ def test_the_main_forecast_failing_at_one_place_leaves_the_others(
     assert tasks(collection) == ALL_TASKS
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_an_ensemble_without_rain_at_one_place_leaves_the_others(
     web: Web, config: str, collection: Any, ensemble_json: dict[str, Any]
 ) -> None:
@@ -236,6 +244,7 @@ def test_earlier_items_of_an_unchecked_rule_are_kept(
     assert swell <= {e.uid for e in collection.events()}
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_the_calendar_says_what_was_not_checked_until_it_is(
     web: Web, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -262,6 +271,7 @@ def test_the_calendar_says_what_was_not_checked_until_it_is(
     assert notices(collection) == []
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_no_notice_from_where_the_user_is_not(
     web: Web, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -290,6 +300,7 @@ def test_the_notices_name_is_reserved() -> None:
         parse_alert("not-checked", {"gust": 1})
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_a_failed_kp_forecast_leaves_the_other_alerts(
     web: Web, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -359,6 +370,7 @@ def tasks_list(collection: Any) -> list[str]:
     return [str(t.component["SUMMARY"]) for t in collection.tasks()]
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_no_wave_data_at_all_is_not_calm_weather(
     waves: Any, config: str, collection: Any, capsys: pytest.CaptureFixture[str], marine_json: dict[str, Any]
 ) -> None:
@@ -381,6 +393,7 @@ def test_no_wave_data_at_all_is_not_calm_weather(
     assert "forecast_point" in str(notice["DESCRIPTION"])
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_items_are_kept_only_where_the_wave_data_is_missing(
     waves: Any, config: str, collection: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -419,6 +432,7 @@ def test_a_missing_hour_does_not_matter_when_another_in_the_window_is_bad(
     assert notices(collection) == []
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_wave_data_ending_early_gives_a_notice_that_keeps_still(
     waves: Any, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -456,6 +470,7 @@ def test_an_ongoing_item_is_not_cut_short_by_missing_data(
     assert swells(collection) == [(at(12), at(24))]
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_the_notice_ends_with_the_gap(waves: Any, config: str, collection: Any) -> None:
     waves(unknown=range(18, 24))
     assert cli.main(["--config", config, "alerts", "--write"]) == 1
@@ -463,6 +478,7 @@ def test_the_notice_ends_with_the_gap(waves: Any, config: str, collection: Any) 
     assert (notice.decoded("DTSTART"), notice.decoded("DTEND")) == (at(18), at(24))
 
 
+@pytest.mark.usefixtures("no_grace")
 def test_the_main_forecast_lacking_a_variable_keeps_the_items(
     web: Web, config: str, collection: Any, forecast_json: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -478,3 +494,220 @@ def test_the_main_forecast_lacking_a_variable_keeps_the_items(
     web.recover()
     monkeypatch.setattr(cli, "_now", lambda: at(96))
     assert cli.main(["--config", config, "alerts", "--json"]) == 1
+
+
+# --- Something missing for long ---
+
+
+@pytest.fixture
+def run_at(config: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    def run(hour: float, *args: str) -> int:
+        monkeypatch.setattr(cli, "_now", lambda: MIDNIGHT + timedelta(hours=hour))
+        return cli.main(["--config", config, "alerts", *(args or ["--write"])])
+
+    return run
+
+
+def test_a_long_outage_is_told_in_the_calendar(web: Web, run_at: Any, collection: Any, state_home: Path) -> None:
+    assert run_at(0) == 0
+    before = {i.uid for i in [*collection.events(), *collection.tasks()]}
+    web.fail(FORECAST_URL)
+    for hour in (1, 2, 5, 6.9):
+        assert run_at(hour) == 1
+        assert notices(collection) == []
+    assert run_at(7) == 1
+    [notice] = notices(collection)
+    assert (
+        str(notice["SUMMARY"]) == "NOT CHECKED: calm, rain, swell, blow (no complete forecast since Thu 12 01:00 UTC)"
+    )
+    assert str(notice["LOCATION"]) == "home"
+    assert notice.decoded("DTSTART") == at(7)
+    assert run_at(8) == 1
+    assert [n["UID"] for n in notices(collection)] == [notice["UID"]]
+    assert before <= {i.uid for i in [*collection.events(), *collection.tasks()]}  # nothing else touched
+    web.recover()
+    assert run_at(9) == 0
+    assert notices(collection) == []
+    assert list(state_home.rglob("*.json")) == []
+    # a new outage starts from scratch
+    web.fail(FORECAST_URL)
+    assert run_at(10) == 1
+    assert notices(collection) == []
+
+
+def test_only_a_run_that_writes_remembers_an_outage(web: Web, run_at: Any, state_home: Path) -> None:
+    web.fail(FORECAST_URL)
+    assert run_at(1, "--json") == 1
+    assert list(state_home.rglob("*")) == []
+
+
+def test_an_outage_at_one_place_is_told_there_only(web: Web, config: str, run_at: Any, collection: Any) -> None:
+    text = CONFIG.replace("places:\n", "watch: [cabin, home]\nplaces:\n  cabin: {position: [60.0, 5.0]}\n")
+    Path(config).write_text(text)
+    web.fail(FORECAST_URL)
+    web.only = 60.0
+    assert run_at(1) == 1
+    assert run_at(3, "home", "--write") == 0  # says nothing about the cabin
+    assert run_at(8) == 1
+    assert [str(n["LOCATION"]) for n in notices(collection)] == ["cabin"]
+
+
+@pytest.mark.parametrize(
+    "content", ["", "[1]", '{"home": 3}', '{"home": {"main": 3}}', '{"home": {"main": "2026-11-12"}}']
+)
+def test_unreadable_state_starts_afresh(web: Web, run_at: Any, collection: Any, state_home: Path, content: str) -> None:
+    web.fail(FORECAST_URL)
+    assert run_at(1) == 1
+    [f] = state_home.rglob("*.json")
+    f.write_text(content)
+    assert run_at(8) == 1
+    assert notices(collection) == []
+    assert run_at(14) == 1
+    assert len(notices(collection)) == 1
+
+
+def test_state_that_cannot_be_written_gives_the_notice_at_once(
+    web: Web,
+    run_at: Any,
+    collection: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "file"))
+    web.fail(MARINE_URL)
+    for hour in (1, 2):
+        assert run_at(hour) == 1
+        assert "warning: cannot remember" in capsys.readouterr().err
+        assert len(notices(collection)) == 1  # there is no telling later
+    web.fail(FORECAST_URL)
+    web.answers[MARINE_URL] = web.good[MARINE_URL]
+    assert run_at(3) == 1
+    assert "no complete forecast" in str(notices(collection)[0]["SUMMARY"])
+
+
+def test_an_unreachable_calendar_during_an_outage_fails_as_before(
+    web: Web, run_at: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unreachable(section: str | None = None) -> Any:
+        raise ValueError("no route to cal.invalid")
+
+    monkeypatch.setattr(cli, "open_calendars", unreachable)
+    web.fail(FORECAST_URL)
+    assert run_at(1) == 1
+    assert "cal.invalid" not in capsys.readouterr().err  # nothing to write yet
+    assert run_at(8) == 1
+    assert "calendar: no route to cal.invalid" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("url", "names"), [(ENSEMBLE_URL, "rain"), (MARINE_URL, "swell, blow")], ids=["ensemble", "marine"]
+)
+def test_a_short_dropout_of_any_forecast_is_no_news(
+    web: Web, run_at: Any, collection: Any, capsys: pytest.CaptureFixture[str], url: str, names: str
+) -> None:
+    assert run_at(0) == 0
+    for hour in range(1, 13):  # every other fetch fails
+        web.fail(url) if hour % 2 else web.recover()
+        capsys.readouterr()
+        assert run_at(hour) == hour % 2
+        assert (f"NOT CHECKED: {names}" in capsys.readouterr().err) == bool(hour % 2)
+        assert notices(collection) == []
+        assert tasks(collection) == ALL_TASKS
+    web.fail(url)
+    for hour in range(13, 19):
+        assert run_at(hour) == 1
+        assert notices(collection) == []
+    assert run_at(19) == 1
+    [notice] = notices(collection)
+    assert str(notice["SUMMARY"]).startswith(f"NOT CHECKED: {names} (")
+
+
+def test_each_forecast_has_its_own_clock(web: Web, run_at: Any, collection: Any) -> None:
+    web.fail(MARINE_URL)
+    assert run_at(1) == 1
+    web.fail(FORECAST_URL)  # which leaves the marine one untried
+    assert run_at(3) == 1
+    web.recover()
+    web.fail(MARINE_URL, ENSEMBLE_URL)
+    assert run_at(5) == 1
+    assert notices(collection) == []
+    assert run_at(7) == 1
+    [notice] = notices(collection)
+    assert str(notice["SUMMARY"]) == "NOT CHECKED: swell, blow (no marine forecast)"
+    assert run_at(11) == 1
+    [notice] = notices(collection)
+    assert "rain" in str(notice["SUMMARY"])
+
+
+def test_a_failed_fetch_counts_also_while_it_does_not_matter(
+    waves: Any, web: Web, config: str, run_at: Any, collection: Any
+) -> None:
+    Path(config).write_text(WAVES_CONFIG.replace("swell: {waves: 2,", "swell: {gust: 90, waves: 2,"))
+    web.fail(MARINE_URL)
+    assert run_at(1) == 0
+    Path(config).write_text(WAVES_CONFIG)  # as if the wind had risen
+    assert run_at(7) == 1
+    assert len(notices(collection)) == 1
+
+
+def test_one_odd_answer_never_reaches_the_calendar(waves: Any, run_at: Any, collection: Any) -> None:
+    waves(unknown=range(10, 17))
+    assert run_at(1) == 1
+    waves()
+    assert run_at(2) == 0
+    waves(unknown=range(72))  # land
+    for hour in (3, 8):
+        assert run_at(hour) == 1
+        assert notices(collection) == []
+    assert run_at(9) == 1
+    [notice] = notices(collection)
+    assert "probably on land" in str(notice["SUMMARY"])
+
+
+def test_a_clock_that_was_ahead_does_not_silence_the_notice(web: Web, run_at: Any, collection: Any) -> None:
+    web.fail(FORECAST_URL)
+    assert run_at(1000) == 1
+    assert run_at(1) == 1
+    assert run_at(6) == 1
+    assert notices(collection) == []
+    assert run_at(7) == 1
+    assert len(notices(collection)) == 1
+
+
+def test_the_notice_goes_with_its_place(web: Web, config: str, run_at: Any, collection: Any) -> None:
+    text = CONFIG.replace("places:\n", "watch: [cabin, home]\nplaces:\n  cabin: {position: [60.0, 5.0]}\n")
+    Path(config).write_text(text)
+    web.fail(MARINE_URL)
+    assert run_at(1) == 1
+    assert run_at(7) == 1
+    assert sorted(str(n["LOCATION"]) for n in notices(collection)) == ["cabin", "home"]
+
+    def others() -> set[str]:
+        items = [*collection.events(), *collection.tasks()]
+        return {i.uid for i in items if not str(i.component["SUMMARY"]).startswith("NOT CHECKED")}
+
+    before = others()
+    Path(config).write_text(text.replace("cabin", "hut"))
+    assert run_at(8, "home", "--write") == 1  # says nothing about other places
+    assert len(notices(collection)) == 2
+    assert run_at(8) == 1
+    assert [str(n["LOCATION"]) for n in notices(collection)] == ["home"]
+    assert before <= others()
+
+
+def test_an_outage_that_takes_the_calendar_along_is_remembered(
+    web: Web, config: str, run_at: Any, collection: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Path(config).write_text(CONFIG + "follow: {alerts: [calm]}\n")
+
+    def unreachable(section: str | None = None) -> Any:
+        raise ValueError("no route to cal.invalid")
+
+    web.fail(FORECAST_URL)
+    with monkeypatch.context() as m:
+        m.setattr(cli, "open_calendars", unreachable)
+        assert run_at(1) != 0
+    assert run_at(7) == 1
+    assert len(notices(collection)) == 1

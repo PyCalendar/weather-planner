@@ -19,13 +19,21 @@ showing the current forecast without:
   the user's edits and triggers change notifications,
 * undoing what the user did.
 
-## The calendar is the only state
+## The calendar is the state
 
 weather-planner keeps no local database of what it wrote. Everything it needs
 to find its items again is stored in the items themselves. A local cache would
 go stale as soon as the user edits or deletes an item, would not be shared
 between machines, and would be lost together with the laptop. The calendar is
 already synchronised and backed up.
+
+There is one exception, `~/.local/state/weather-planner/failing.json`: since
+when each place has been without each of its forecasts, or data in it. A run
+that fails has nothing to write in the calendar, where the user would see it,
+and nothing there tells when the last good run was, since a run that changes
+nothing writes nothing. The file is gone as soon as all forecasts are back.
+Losing it only delays a notice; when it cannot be written, the notice comes at
+once instead.
 
 ## Identity: random UIDs, matched by key and overlap
 
@@ -126,14 +134,24 @@ leaving). Where that reaches the horizon, which moves with the clock, the event
 lasts to the end of that day instead, or every run would rewrite it. It is the
 one item that is deleted after it has begun: once the rules are evaluated
 again, it is wrong. A marine grid point on land never gets better by itself,
-so there the event stays, and its text says why and what to do.
+so there the event stays, and its text says why and what to do. A run for all
+places deletes such events at places no longer in the configuration (nor on the
+itinerary); other items there are left alone.
+
+An hour offline, or one odd answer, is common and no news. The event therefore
+comes only when the same forecast has failed, or lacked data the alerts need,
+in every run for 6 hours; a good answer starts the count afresh. The items are
+kept, and the run exits with 1, from the first failure.
 
 A notice that is always there is soon ignored, so there is none for windows
 beyond the usual reach of a forecast (the Kp forecast ends within three days,
 whatever the horizon). Items there are still kept.
 
-When the main forecast cannot be fetched, nothing at the place is evaluated or
-written, and there is no such event.
+When the main forecast cannot be fetched, nothing at the place is evaluated,
+and its items are left alone. The other forecasts are not asked for then, so
+their counts go on. With `follow`, a calendar that cannot be read ends the run
+before any forecast is asked for; that counts as a failure of the main one, for
+the places known without the calendar.
 
 Deleting an open task whose alert vanished also deletes whatever the user
 changed on it (priority, notes, a moved deadline). That is a known open

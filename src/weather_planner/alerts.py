@@ -237,6 +237,13 @@ class Unchecked:
         }
 
 
+def without_forecast(rule: AlertRule, now: datetime, since: datetime) -> Unchecked:
+    """*rule* at a place where the main forecast has failed, or lacked data, *since* then."""
+    return Unchecked(
+        rule, [MAIN], f"no complete forecast since {since:%a %d %H:%M} UTC", [(_hour(now), _end(rule, now))]
+    )
+
+
 def unchecked_summary(unchecked: Sequence[Unchecked]) -> str:
     """One line naming the rules that were not evaluated, and why."""
     by_cause: dict[str, list[str]] = {}

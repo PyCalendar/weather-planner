@@ -167,21 +167,24 @@ alerts:
 
 A name in `watch` or in a place's list may be given only once. If one
 place's forecast fails, the others are still checked and written, and
-the run exits with 1.
+the run exits with 1. The place's own items stay as they are.
 
 Missing data is not good weather. When the ensemble forecast (for `rain`),
 the marine forecast (for `waves`) or the Kp forecast (for `aurora`) cannot be
 fetched, or any forecast lacks data for some hours or altogether, the alerts
 that can be decided without it still are: one bad hour in a window is enough
 for an alert, and one condition known to fail is enough for none. The rest
-are named, with the times and the reason, in a `NOT CHECKED` line, under
-`not_checked` with `--json`, and with `--write` in an event at the place,
-which goes away once they have been checked again. Until then their items
-from earlier runs stay in the calendar at those times. Such a run also exits
-with 1, so the systemd service shows as failed; the timer still starts the
-next run. No alert may be called `not-checked`.
+are named, with the times and the reason, in a `NOT CHECKED` line, and under
+`not_checked` with `--json`; their items from earlier runs stay in the
+calendar at those times. Such a run also exits with 1, so the systemd service
+shows as failed; the timer still starts the next run.
 
-If the marine model has the `forecast_point` on land, that lasts until you
+Once a place has been without one of its forecasts, the main one included, or
+some of the data in it, for 6 hours, `alerts --write` also puts a
+`NOT CHECKED` event at the place. It goes away when the alerts have been
+checked again. No alert may be called `not-checked`.
+
+If the marine model has the `forecast_point` on land, the event stays until you
 move the point. A `horizon` longer than a forecast reaches gives no such
 notice: about 8 days for waves, 14 for rain, 15 for the rest of the weather,
 and 1.5 to 3 for the aurora.

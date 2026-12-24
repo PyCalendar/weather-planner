@@ -22,7 +22,7 @@ the task's deadline) forward every hour would say nothing new.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timezone
@@ -303,16 +303,18 @@ def _sync_kind(
     kind: str,
     report: Report,
     unchecked: Mapping[str, Spans],
+    only: str | None = None,
 ) -> None:
     """Bring the events (or tasks) for *place* in line with *alerts*.
 
     Every alert is matched to an existing item (updated), or gets a new one
     (created in *collection*).  Existing items are looked for in all of
     *searched*; those left unmatched are deleted if still in the future,
-    unless their rule was *unchecked* there.
+    unless their rule was *unchecked* there.  With *only*, the items of
+    other rules are not looked at.
     """
     label = "event" if kind == EVENT else "task"
-    existing = _own_for_place(searched, place, kind)
+    existing = [i for i in _own_for_place(searched, place, kind) if only is None or _rule(i.component) == only]
     used: set[str] = set()  # UIDs of the items matched so far; each item serves one alert only
 
     for alert in alerts:
@@ -396,6 +398,31 @@ def sync(
         report,
         unchecked,
     )
+    return report
+
+
+def sync_notice(calendars: Calendars, place: Place, notice: Alert, now: datetime) -> Report:
+    """Put *notice*, about unchecked alerts, in the calendar, leaving all other items at *place* alone."""
+    report = Report()
+    events = calendars.events
+    searched = _searched(calendars, events, Component.EVENT)
+    _sync_kind(events, searched, place, [notice], now, EVENT, report, {}, only=notice.name)
+    return report
+
+
+def prune_notices(calendars: Calendars, places: Iterable[Place], now: datetime) -> Report:
+    """Delete the unexpired notices about unchecked alerts that are at none of *places*, and nothing else."""
+    report = Report()
+    known = list(places)
+    searcher = Searcher(event=True)
+    searcher.add_property_filter("categories", CATEGORY)
+    for collection in _searched(calendars, calendars.events, Component.EVENT):
+        for item in collection.search(searcher):
+            c = item.component
+            if _rule(c) != NOT_CHECKED or any(_at_place(c, place) for place in known) or _span(item)[1] <= now:
+                continue
+            report.deleted.append(f"event: {c['SUMMARY']}")
+            item.delete()
     return report
 
 
