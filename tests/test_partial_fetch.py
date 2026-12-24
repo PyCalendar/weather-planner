@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -152,7 +153,9 @@ def test_rules_not_needing_the_failed_forecast_are_still_checked(
     captured = capsys.readouterr()
     out = json.loads(captured.out)
     assert {a["name"] for a in out["alerts"]} == checked
-    assert out["not_checked"] == [{"name": n, "missing": [source]} for n in skipped]
+    reason = f"no {source} forecast"
+    spans = [{"start": NOW.isoformat(), "end": (NOW + timedelta(hours=48)).isoformat()}]
+    assert out["not_checked"] == [{"name": n, "missing": [source], "reason": reason, "spans": spans} for n in skipped]
     assert f"warning: home: no {source} forecast" in captured.err
     assert f"NOT CHECKED: {', '.join(skipped)}" in captured.err
     assert cli.main(["--config", config, "alerts"]) == 1
@@ -311,3 +314,167 @@ def test_a_failed_kp_forecast_leaves_the_other_alerts(
     assert tasks(collection) == ALL_TASKS | {"look up"}
     [notice] = notices(collection)
     assert str(notice["SUMMARY"]) == "NOT CHECKED: aurora (no Kp forecast)"
+
+
+# --- A marine forecast with holes: from midnight on, 3 m in the hours given, else calm ---
+
+MIDNIGHT = datetime(2026, 11, 12, tzinfo=timezone.utc)
+WAVES_CONFIG = """
+places:
+  home: {position: [60.39, 5.32]}
+default_place: home
+alerts:
+  swell: {waves: 2, task: double the lines}
+  calm: {gust: 0, event: false, task: enjoy it}
+"""
+
+
+def at(hour: int) -> datetime:
+    return MIDNIGHT + timedelta(hours=hour)
+
+
+@pytest.fixture
+def waves(web: Web, config: str, marine_json: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Any:
+    Path(config).write_text(WAVES_CONFIG)
+    monkeypatch.setattr(cli, "_now", lambda: MIDNIGHT)
+
+    def set_waves(high: Iterable[int] = (), unknown: Iterable[int] = ()) -> None:
+        high, unknown = set(high), set(unknown)
+        n = len(marine_json["hourly"]["time"])
+        heights = [None if h in unknown else 3.0 if h in high else 0.0 for h in range(n)]
+        hourly = {**marine_json["hourly"], "wave_height": heights}
+        web.answers[MARINE_URL] = Response({**marine_json, "hourly": hourly})
+
+    return set_waves
+
+
+def swells(collection: Any) -> list[tuple[datetime, datetime]]:
+    """The spans of the swell events; each must have its task."""
+    found = [e.component for e in collection.events() if str(e.component["SUMMARY"]).startswith("swell")]
+    assert len([t for t in tasks_list(collection) if t == "double the lines"]) == len(found)
+    return sorted((c.decoded("DTSTART"), c.decoded("DTEND")) for c in found)
+
+
+def tasks_list(collection: Any) -> list[str]:
+    return [str(t.component["SUMMARY"]) for t in collection.tasks()]
+
+
+def test_no_wave_data_at_all_is_not_calm_weather(
+    waves: Any, config: str, collection: Any, capsys: pytest.CaptureFixture[str], marine_json: dict[str, Any]
+) -> None:
+    waves(high=range(12, 15))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    capsys.readouterr()
+    waves(unknown=range(72))
+    assert cli.main(["--config", config, "alerts", "--write", "--json"]) == 1
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    lat, lon = marine_json["latitude"], marine_json["longitude"]
+    why = f"no wave data at {lat:.3f},{lon:.3f}, probably on land"
+    assert {a["name"] for a in out["alerts"]} == {"calm"}
+    [u] = out["not_checked"]
+    assert (u["name"], u["missing"], u["reason"]) == ("swell", ["marine"], why)
+    assert why in captured.err
+    assert swells(collection) == [(at(12), at(15))]
+    [notice] = notices(collection)
+    assert str(notice["SUMMARY"]) == f"NOT CHECKED: swell ({why})"
+    assert "forecast_point" in str(notice["DESCRIPTION"])
+
+
+def test_items_are_kept_only_where_the_wave_data_is_missing(
+    waves: Any, config: str, collection: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waves(high=[*range(12, 15), *range(30, 33)])
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    assert swells(collection) == [(at(12), at(15)), (at(30), at(33))]
+    waves(unknown=range(10, 17))
+    capsys.readouterr()
+    assert cli.main(["--config", config, "alerts", "--write", "--json"]) == 1
+    [u] = json.loads(capsys.readouterr().out)["not_checked"]
+    assert u["spans"] == [{"start": at(9).isoformat(), "end": at(18).isoformat()}]  # in whole windows
+    assert swells(collection) == [(at(12), at(15))]
+    [notice] = notices(collection)
+    assert "swell: Thu 12 09:00 - Thu 12 18:00 UTC" in str(notice["DESCRIPTION"])
+    assert notice.decoded("DTSTART") == at(9)
+    waves()
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    assert swells(collection) == []
+    assert notices(collection) == []
+
+
+def test_an_item_does_not_shrink_where_the_wave_data_is_missing(waves: Any, config: str, collection: Any) -> None:
+    waves(high=range(12, 24))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    waves(high=range(15, 18), unknown=[*range(12, 15), *range(18, 21)])  # calm again from 21
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    assert swells(collection) == [(at(12), at(21))]
+
+
+def test_a_missing_hour_does_not_matter_when_another_in_the_window_is_bad(
+    waves: Any, config: str, collection: Any
+) -> None:
+    waves(high=[13], unknown=[12, 14])
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    assert swells(collection) == [(at(12), at(15))]
+    assert notices(collection) == []
+
+
+def test_wave_data_ending_early_gives_a_notice_that_keeps_still(
+    waves: Any, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "_now", lambda: at(1))
+    waves(unknown=range(24, 72))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    assert "swell: from Fri 13 00:00 UTC on" in capsys.readouterr().out
+    [notice] = notices(collection)
+    assert notice.decoded("DTSTART") == at(24)
+    monkeypatch.setattr(cli, "_now", lambda: at(4))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    assert "event: NOT CHECKED" not in capsys.readouterr().out
+    assert [n["UID"] for n in notices(collection)] == [notice["UID"]]
+
+
+def test_a_gap_does_not_matter_where_another_condition_fails(
+    waves: Any, web: Web, config: str, collection: Any
+) -> None:
+    Path(config).write_text(WAVES_CONFIG.replace("swell: {waves: 2,", "swell: {gust: 90, waves: 2,"))
+    waves(unknown=range(10, 17))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    web.fail(MARINE_URL)
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    assert notices(collection) == []
+
+
+def test_an_ongoing_item_is_not_cut_short_by_missing_data(
+    waves: Any, config: str, collection: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waves(high=range(12, 24))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    monkeypatch.setattr(cli, "_now", lambda: at(14))
+    waves(high=[12, 13], unknown=range(14, 72))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    assert swells(collection) == [(at(12), at(24))]
+
+
+def test_the_notice_ends_with_the_gap(waves: Any, config: str, collection: Any) -> None:
+    waves(unknown=range(18, 24))
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    [notice] = notices(collection)
+    assert (notice.decoded("DTSTART"), notice.decoded("DTEND")) == (at(18), at(24))
+
+
+def test_the_main_forecast_lacking_a_variable_keeps_the_items(
+    web: Web, config: str, collection: Any, forecast_json: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cli.main(["--config", config, "alerts", "--write"]) == 0
+    monkeypatch.setattr(cli, "_now", lambda: MIDNIGHT)
+    hourly = {k: [None] * len(v) if "gust" in k else v for k, v in forecast_json["hourly"].items()}
+    web.answers[FORECAST_URL] = Response({**forecast_json, "hourly": hourly})
+    assert cli.main(["--config", config, "alerts", "--write"]) == 1
+    assert tasks(collection) == ALL_TASKS
+    [notice] = notices(collection)
+    assert str(notice["SUMMARY"]) == "NOT CHECKED: calm, blow (no gust data)"
+    # or it is an old one, with nothing about the time to come
+    web.recover()
+    monkeypatch.setattr(cli, "_now", lambda: at(96))
+    assert cli.main(["--config", config, "alerts", "--json"]) == 1

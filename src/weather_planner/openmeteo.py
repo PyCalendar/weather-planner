@@ -57,6 +57,7 @@ UNITS = {
     "direction": "degrees, wind from",
     "swell_direction": "degrees, swell from",
 }
+MAX_DAYS = 16  # what the APIs give at most
 DEFAULT_MODELS = ("ecmwf_ifs025", "icon_seamless", "gfs_seamless")
 DEFAULT_ENSEMBLE_MODEL = "ecmwf_ifs025"
 

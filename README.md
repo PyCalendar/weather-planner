@@ -169,14 +169,22 @@ A name in `watch` or in a place's list may be given only once. If one
 place's forecast fails, the others are still checked and written, and
 the run exits with 1.
 
-If only the ensemble forecast (for `rain`), the marine forecast (for
-`waves`) or the Kp forecast (for `aurora`) fails, the alerts that do not need it are still checked. The rest are
-named in a `NOT CHECKED` line, under `not_checked` with `--json`, and with
-`--write` in an event at the place, which goes away once they have been
-checked again. Until then their items from earlier runs stay in the calendar
-as they were. Such a run also exits with 1, so the systemd service shows as
-failed; the timer still starts the next run. No alert may be called
-`not-checked`.
+Missing data is not good weather. When the ensemble forecast (for `rain`),
+the marine forecast (for `waves`) or the Kp forecast (for `aurora`) cannot be
+fetched, or any forecast lacks data for some hours or altogether, the alerts
+that can be decided without it still are: one bad hour in a window is enough
+for an alert, and one condition known to fail is enough for none. The rest
+are named, with the times and the reason, in a `NOT CHECKED` line, under
+`not_checked` with `--json`, and with `--write` in an event at the place,
+which goes away once they have been checked again. Until then their items
+from earlier runs stay in the calendar at those times. Such a run also exits
+with 1, so the systemd service shows as failed; the timer still starts the
+next run. No alert may be called `not-checked`.
+
+If the marine model has the `forecast_point` on land, that lasts until you
+move the point. A `horizon` longer than a forecast reaches gives no such
+notice: about 8 days for waves, 14 for rain, 15 for the rest of the weather,
+and 1.5 to 3 for the aurora.
 
 ### Following the calendar
 
@@ -291,7 +299,8 @@ For a harbour, put `forecast_point` out at sea and alert on the waves
 outside that make the harbour uncomfortable. The one point serves the
 wind as well, which out there is a bit stronger than inside: an alert
 errs towards coming. The marine model's grid is coarse; when its point
-falls on land there are no waves, and `alerts` warns about that.
+falls on land there are no waves, and `alerts` reports the waves alerts
+as not checked.
 
 ```yaml
 alerts:

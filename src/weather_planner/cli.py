@@ -19,16 +19,26 @@ from .alerts import (
     Alert,
     Spans,
     Unchecked,
-    evaluate,
+    check,
     hourly,
     unchecked_notice,
     unchecked_summary,
-    wave_data_warning,
+    unchecked_times,
 )
 from .calendar import Report, find_moves, open_calendars, prune_sky, sync, sync_sky
 from .config import AlertRule, Config, load_config
 from .itinerary import LOOKBACK, Stay, clip, timeline
-from .openmeteo import DEFAULT_MODELS, UNITS, Client, Ensemble, Forecast, Marine, value_at, window_indices
+from .openmeteo import (
+    DEFAULT_MODELS,
+    MAX_DAYS,
+    UNITS,
+    Client,
+    Ensemble,
+    Forecast,
+    Marine,
+    value_at,
+    window_indices,
+)
 from .places import Place, compass_name, parse_twilight
 from .probability import probability_exceeds
 from .sky import local_span, sky_events, summary
@@ -38,7 +48,6 @@ from .units import to_unit
 RAIN_THRESHOLD_MM = 0.1
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 FOREVER = datetime.max.replace(tzinfo=timezone.utc)
-MAX_DAYS = 16
 MAX_HOURS = MAX_DAYS * 24
 
 
@@ -231,7 +240,7 @@ def _extra_forecast(place: Place, name: str, fetch: Callable[[], T]) -> T | None
 def _place_alerts(
     client: Client, place: Place, rules: list[AlertRule], wind_unit: str, now: datetime, kp: KpForecast | None = None
 ) -> tuple[list[Alert], list[Unchecked]]:
-    """The alerts *rules* give at *place*, and the rules left unchecked for want of a forecast besides the main one.
+    """The alerts *rules* give at *place*, and the rules left unchecked somewhere for want of data.
 
     Raises ValueError when the main forecast fails."""
     if not rules:
@@ -246,21 +255,13 @@ def _place_alerts(
         ens = _extra_forecast(place, "ensemble", lambda: client.ensemble(lat, lon, days=days))
     if "marine" in wanted:
         marine = _extra_forecast(place, "marine", lambda: client.marine(lat, lon, days=days))
-    extra = {"ensemble": ens, "marine": marine, "Kp": kp}
-    failed = {name for name in wanted if extra[name] is None}
-    if marine is not None:
-        warning = wave_data_warning(marine, now, max(r.horizon for r in rules if "waves" in r.conditions))
-        if warning:
-            print(f"warning: {place.name}: {warning}", file=sys.stderr)
     alerts = []
     unchecked = []
     for r in rules:
-        missing = [EXTRA_FORECASTS[c] for c in r.conditions if EXTRA_FORECASTS.get(c) in failed]
-        if missing:
-            hour = now.replace(minute=0, second=0, microsecond=0)
-            unchecked.append(Unchecked(r, missing, [(hour, hour + r.horizon)]))
-        else:
-            alerts += evaluate(r, place, fc, ens, now, wind_unit, marine, kp)
+        found, left = check(r, place, fc, ens, now, wind_unit, marine, kp)
+        alerts += found
+        if left is not None:
+            unchecked.append(left)
     return alerts, unchecked
 
 
@@ -288,14 +289,13 @@ class Target:
 
     def restrict_unchecked(self, unchecked: list[Unchecked]) -> list[Unchecked]:
         """The same for what was not checked: where the rule does not apply, nothing is amiss."""
-        out = []
-        for u in unchecked:
-            spans = self.rules[u.rule.name][1]
-            if spans is not None:
-                u = replace(u, spans=[part for s, e in u.spans for part in clip(s, e, spans)])
-            if u.spans:
-                out.append(u)
-        return out
+
+        def within(name: str, given: Spans) -> Spans:
+            spans = self.rules[name][1]
+            return given if spans is None else [part for s, e in given for part in clip(s, e, spans)]
+
+        out = [replace(u, spans=within(u.rule.name, u.spans), beyond=within(u.rule.name, u.beyond)) for u in unchecked]
+        return [u for u in out if u.spans or u.beyond]
 
 
 def _stays(config: Config, start: datetime, end: datetime) -> list[Stay]:
@@ -369,10 +369,13 @@ def cmd_alerts(args: argparse.Namespace) -> int:
         try:
             alerts, unchecked = _place_alerts(client, place, rules, config.wind_unit, now, kp)
             unchecked = target.restrict_unchecked(unchecked)
+            # Their items are kept, but that no forecast reaches so far is no news
+            keep = {u.rule.name: u.spans + u.beyond for u in unchecked}
+            unchecked = [u for u in unchecked if u.spans]
             if unchecked:
                 print(f"warning: {place.name}: {unchecked_summary(unchecked)}", file=sys.stderr)
                 failed = True
-            found.append((place, target.restrict(alerts), unchecked))
+            found.append((place, target.restrict(alerts), unchecked, keep))
         except ValueError as e:
             print(f"{place.name}: {e}" if len(targets) > 1 else e, file=sys.stderr)
             failed = True
@@ -385,24 +388,24 @@ def cmd_alerts(args: argparse.Namespace) -> int:
                 "alerts": [a.to_json() for a in alerts],
                 "not_checked": [u.to_json() for u in unchecked],
             }
-            for place, alerts, unchecked in found
+            for place, alerts, unchecked, _ in found
         ]
         json.dump(output[0] if len(targets) == 1 else {"places": output}, sys.stdout, indent=1)
         print()
     else:
-        for place, alerts, unchecked in found:
+        for place, alerts, unchecked, _ in found:
             if len(targets) > 1:
                 print(f"{place.name}:")
             if unchecked:
-                print(unchecked_summary(unchecked))
+                print("\n  ".join([unchecked_summary(unchecked), *unchecked_times(unchecked, now)]))
             print_alerts(alerts)
     if args.write:
         try:
             with open_calendars(config.config_section) as calendars:
-                for place, alerts, unchecked in found:
+                for place, alerts, unchecked, keep in found:
                     if unchecked:  # whoever reads the calendar must not take silence for good weather
                         alerts = [*alerts, unchecked_notice(unchecked, now)]
-                    report = sync(calendars, place, alerts, now, {u.rule.name for u in unchecked})
+                    report = sync(calendars, place, alerts, now, keep)
                     print_report(report, sys.stderr if args.json else sys.stdout)
         except (CalendaringError, ValueError) as e:
             print(f"calendar: {e}", file=sys.stderr)

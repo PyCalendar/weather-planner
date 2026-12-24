@@ -5,13 +5,14 @@ from typing import Any
 
 import pytest
 
-from weather_planner.alerts import evaluate, nth_worst, wave_data_warning
+from weather_planner.alerts import check, evaluate, nth_worst
 from weather_planner.config import AlertRule, parse_alert
 from weather_planner.openmeteo import Ensemble, Forecast, Marine
 from weather_planner.places import parse_place
 from weather_planner.swpc import KpForecast, parse_kp
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+H = timedelta(hours=1)
 OPEN = parse_place("open", {"position": [0, 0]})
 NORTH_SHELTERED = parse_place("bay", {"position": [0, 0], "shelter": {"N": 0.9}})
 
@@ -258,11 +259,101 @@ def test_out_of_sector_wave_reports_no_direction() -> None:
     assert alert.direction is None
 
 
-def test_wave_data_warning() -> None:
-    horizon = timedelta(hours=24)
-    assert wave_data_warning(marine(1.0), T0, horizon) is None
-    assert "no wave data" in (wave_data_warning(marine([None] * 24), T0, horizon) or "")
-    assert "ends" in (wave_data_warning(marine(1.0, hours=12), T0, horizon) or "")
+def gaps(r: AlertRule, fc: Forecast, **more: Any) -> list[tuple[int, int]]:
+    """Where *r* is left unchecked, in hours from T0."""
+    _, u = check(r, OPEN, fc, more.pop("ens", None), T0, **more)
+    return [((s - T0) // H, (e - T0) // H) for s, e in u.spans] if u else []
+
+
+def test_unchecked_waves() -> None:
+    fc = forecast(a={})
+    r = rule(waves=2, horizon="21h")
+    assert gaps(r, fc, marine=marine(1.0)) == []
+    assert gaps(r, fc, marine=marine(3.0)) == []
+    assert gaps(r, fc, marine=marine(1.0, hours=12)) == [(12, 21)]
+    # a high wave from an unknown direction may be from the sector; a low one does not matter
+    nulls: list[float | None] = [None] * 24
+    heights: list[float | None] = [3.0 if 6 <= h < 9 else 1.0 for h in range(24)]
+    assert gaps(rule(waves=2, horizon="21h", direction="45-135"), fc, marine=marine(heights, nulls)) == [(6, 9)]
+
+
+def test_no_waves_is_only_blamed_on_land_when_there_are_none_at_all() -> None:
+    def cause(m: Marine) -> str:
+        _, u = check(rule(waves=2, horizon="6h"), OPEN, forecast(a={}), None, T0, marine=m)
+        assert u is not None
+        return u.cause
+
+    assert "land" in cause(marine([None] * 24))
+    assert cause(marine([None] * 6 + [1.0] * 18)) == "no wave data"
+    assert cause(marine([None] * 3 + [1.0] * 21)) == "wave data missing for some hours"
+
+
+@pytest.mark.parametrize(
+    ("conditions", "variable", "calm"),
+    [
+        ({"wind": 20}, "wind_speed_10m", 1.0),
+        ({"gust": 20}, "wind_gusts_10m", 1.0),
+        ({"effective_gust": 20}, "wind_gusts_10m", 1.0),
+        ({"effective_gust": 20}, "wind_direction_10m", 0.0),
+        ({"gust": 20, "direction": "315-45"}, "wind_direction_10m", 0.0),
+        ({"gust": 20, "mean": True}, "wind_gusts_10m", 1.0),
+        ({"temperature_below": 0}, "temperature_2m", 10.0),
+        ({"temperature_above": 30}, "temperature_2m", 10.0),
+        ({"temperature_below": 0, "mean": True}, "temperature_2m", 10.0),
+        ({"cape": 500}, "cape", 0.0),
+        ({"sunshine": "2h"}, "sunshine_duration", 0.0),
+        ({"snow": 1}, "snowfall", 0.0),
+        ({"cloud_cover_below": 20}, "cloud_cover", 100.0),
+    ],
+)
+def test_missing_data_is_not_good_weather(conditions: dict[str, Any], variable: str, calm: float) -> None:
+    r = rule(**conditions, horizon="21h")
+    base = {"wind_gusts_10m": 1.0}
+    assert gaps(r, forecast(a={**base, variable: calm})) == []
+    assert gaps(r, forecast(a={**base, variable: None})) == [(0, 21)]
+    hole = [None if 7 <= h <= 8 else calm for h in range(24)]
+    assert gaps(r, forecast(a={**base, variable: hole})) == [(6, 9)]
+    # another model has the hours one lacks
+    assert gaps(r, forecast(a={**base, variable: hole}, b={**base, variable: calm})) == []
+    # the forecast stops short, or has nothing
+    assert gaps(r, forecast(hours=13, a={**base, variable: calm})) == [(12, 21)]
+    assert gaps(r, Forecast(times=[], grid_point=(0, 0))) == [(0, 21)]
+
+
+def test_missing_rain_and_kp_are_not_good_weather() -> None:
+    fc = forecast(a={})
+    r = rule(rain=1, horizon="21h")
+    dry = ensemble([0.0, 0.0])
+    assert gaps(r, fc, ens=dry) == []
+    assert gaps(r, fc, ens=Ensemble(dry.times, (0, 0), {})) == [(0, 21)]
+    assert gaps(r, fc, ens=Ensemble(dry.times, (0, 0), {"precipitation": [[None] * 24] * 2})) == [(0, 21)]
+    assert gaps(r, fc) == [(0, 21)]  # not fetched at all
+    r = rule(aurora=3, horizon="21h")
+    assert gaps(r, fc, kp=KpForecast([(T0 + k * 3 * H, 1.0) for k in range(8)])) == []
+    assert gaps(r, fc, kp=KpForecast([(T0 - 48 * H, 5.0)])) == [(0, 21)]
+    assert gaps(r, fc, kp=KpForecast([(T0 + k * 3 * H, 1.0) for k in range(8) if k != 2])) == [(6, 9)]
+
+
+def test_a_condition_known_to_fail_settles_the_window() -> None:
+    calm = forecast(a={"wind_gusts_10m": 1.0})
+    for r in (rule(gust=20, waves=2, horizon="21h"), rule(waves=2, gust=20, horizon="21h")):
+        assert gaps(r, calm) == []
+        assert gaps(r, forecast(a={"wind_gusts_10m": [30.0 if 4 <= h <= 6 else 1.0 for h in range(24)]})) == [(3, 6)]
+
+
+def test_no_notice_about_hours_no_forecast_reaches() -> None:
+    fc = forecast(hours=96, a={"wind_gusts_10m": 1.0})
+    kp = KpForecast([(T0 + k * 3 * H, 1.0) for k in range(17)])  # ends 51 h ahead, as NOAA's does
+    _, u = check(rule(aurora=3, horizon="3d"), OPEN, fc, None, T0, kp=kp)
+    assert u is not None
+    assert u.spans == []
+    assert u.beyond == [(T0 + 51 * H, T0 + 72 * H)]
+    # late in the day, or before the day's new list is out, it ends sooner
+    _, u = check(rule(aurora=3, horizon="48h"), OPEN, fc, None, T0, kp=KpForecast(kp.periods[:13]))
+    assert u is not None
+    assert u.spans == []
+    # nor about a sum the horizon cuts short: a later run sees all of it
+    assert gaps(rule(snow=1, window="24h", horizon="36h"), forecast(hours=48, a={"snowfall": 0.0})) == []
 
 
 def test_mean_averages_the_window_instead_of_the_worst_hour() -> None:
@@ -336,7 +427,6 @@ def test_clear_sky_from_the_cloud_cover() -> None:
     assert not evaluate(rule(cloud_cover_below=20, worst=2), OPEN, cloudy, None, T0)
 
 
-H = timedelta(hours=1)
 TROMSO = parse_place("tromso", {"position": [69.6492, 18.9553]})
 
 

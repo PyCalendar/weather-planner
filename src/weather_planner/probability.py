@@ -26,7 +26,7 @@ def probability_exceeds(
     """
     idx = window_indices(ensemble.times, start, end, variable)
     hits = total = 0
-    for member in ensemble.members[variable]:
+    for member in ensemble.members.get(variable, []):
         window = [v for v in (member[i] for i in idx) if v is not None]
         if not window:
             continue

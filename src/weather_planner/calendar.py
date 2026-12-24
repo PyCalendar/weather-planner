@@ -22,7 +22,7 @@ the task's deadline) forward every hour would say nothing new.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timezone
@@ -33,7 +33,7 @@ import icalendar
 from calendaring import Component, SyncItem, SyncTask, Workspace
 from icalendar_searcher import Searcher
 
-from .alerts import Alert
+from .alerts import Alert, Spans
 from .config import NOT_CHECKED, OWN_PREFIX
 from .itinerary import Move
 from .places import Place, distance_km
@@ -286,6 +286,14 @@ def _create(collection: Any, place: Place, a: Alert, kind: str) -> SyncItem:
     return cast(SyncItem, item)
 
 
+def _keep_unchecked(a: Alert, start: datetime, end: datetime, unchecked: Spans) -> Alert:
+    """*a* stretched to what its item's span, *start* to *end*, already covered of the *unchecked* spans."""
+    spans = [(s, e) for s, e in unchecked if s < end and start < e]
+    first = max(start, min((s for s, _ in spans), default=a.start))
+    last = min(end, max((e for _, e in spans), default=a.end))
+    return replace(a, start=min(a.start, first), end=max(a.end, last))
+
+
 def _sync_kind(
     collection: Any,
     searched: list[Any],
@@ -294,14 +302,14 @@ def _sync_kind(
     now: datetime,
     kind: str,
     report: Report,
-    unchecked: Collection[str],
+    unchecked: Mapping[str, Spans],
 ) -> None:
     """Bring the events (or tasks) for *place* in line with *alerts*.
 
     Every alert is matched to an existing item (updated), or gets a new one
     (created in *collection*).  Existing items are looked for in all of
     *searched*; those left unmatched are deleted if still in the future,
-    unless their rule is among the *unchecked*.
+    unless their rule was *unchecked* there.
     """
     label = "event" if kind == EVENT else "task"
     existing = _own_for_place(searched, place, kind)
@@ -319,7 +327,8 @@ def _sync_kind(
             continue  # done or dropped by the user; leave it, but don't create a replacement either
 
         # Once an alert has begun, keep the start it was written with (see the module docstring).
-        began, _ = _span(match)
+        began, ended = _span(match)
+        alert = _keep_unchecked(alert, began, ended, unchecked.get(alert.name, []))
         if began < alert.start and began <= now:
             alert = replace(alert, start=began)
         if _set(match, alert, place):
@@ -328,12 +337,15 @@ def _sync_kind(
 
     # Whatever no alert claimed is stale: the forecast no longer warrants it.
     for item in existing:
-        if item.uid in used or _rule(item.component) in unchecked:
+        if item.uid in used:
             continue
         start, end = _span(item)
+        rule = _rule(item.component)
+        if any(s < end and start < e for s, e in unchecked.get(rule, [])):
+            continue
         # Past and ongoing items are history; open tasks are the only tasks to remove.
         # A notice about unchecked alerts has always begun, and is wrong once they are checked.
-        stale = end > now if _rule(item.component) == NOT_CHECKED else start >= now
+        stale = end > now if rule == NOT_CHECKED else start >= now
         if stale and not (kind == TODO and _closed(item)):
             report.deleted.append(f"{label}: {item.component['SUMMARY']}")
             item.delete()
@@ -346,7 +358,11 @@ def _searched(calendars: Calendars, target: Any, component: Component) -> list[A
 
 
 def sync(
-    calendars: Calendars, place: Place, alerts: list[Alert], now: datetime, unchecked: Collection[str] = ()
+    calendars: Calendars,
+    place: Place,
+    alerts: list[Alert],
+    now: datetime,
+    unchecked: Mapping[str, Spans] | None = None,
 ) -> Report:
     """Bring weather-planner's events and tasks for *place* in line with *alerts*, the latest forecast.
 
@@ -354,11 +370,11 @@ def sync(
     and a task (when its rule has a ``task``).  Items written on earlier runs
     are updated to match; missing ones are created; ours that no alert
     accounts for any more are deleted, within the limits described in the
-    module docstring.  *unchecked* names the rules that could not be evaluated,
-    whose items are left as they are.  Items for other places, and items weather-planner did
-    not write, are left alone.
+    module docstring.  *unchecked* gives the rules that could not be evaluated,
+    and in which spans; their items there are kept.  Items for other places, and items weather-planner did not write, are left alone.
     """
     report = Report()
+    unchecked = unchecked or {}
     events, tasks = calendars.events, calendars.tasks
     _sync_kind(
         events,
